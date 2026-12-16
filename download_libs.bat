@@ -1,5 +1,13 @@
 @echo off
+if "%_SEARCH4EXCEL_UTF8%"=="1" goto :utf8_main
 chcp 65001 >nul
+setlocal
+set "_SEARCH4EXCEL_UTF8=1"
+cmd /c ""%~f0" %*"
+set "RC=%ERRORLEVEL%"
+endlocal & exit /b %RC%
+
+:utf8_main
 setlocal
 
 REM ============================================================================

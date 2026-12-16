@@ -1,0 +1,28 @@
+# コンパイル生成物
+classes/
+*.class
+
+# 検索インデックスおよびマニフェスト（ローカルパス・ファイル本文を含むため除外）
+index_data/*
+!index_data/.gitkeep
+
+# 実行ログ（ローカルパスを含むため除外）
+logs/
+*.log
+
+# 検索結果のエクスポートファイル
+search_result_*.csv
+*.csv
+
+# 外部依存JAR（download_libs.bat または lib/DEPENDENCIES.txt から取得）
+lib/*.jar
+
+# OS・エディタ固有ファイル
+.DS_Store
+Thumbs.db
+.idea/
+*.iml
+.vscode/
+.settings/
+.classpath
+.project

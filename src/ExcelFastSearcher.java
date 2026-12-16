@@ -688,15 +688,25 @@ public class ExcelFastSearcher {
 
     /**
      * 1キーワードの検索クエリを構築する。
-     * 空白を含まないキーワードは通常フィールド（content）と空白圧縮フィールド（content_compact）の
-     * 両方をOR検索し、セル内改行や全角スペースを含む語句（例: 収入⏎保障）の漏検を防ぐ。
+     * <p>
+     * ・検索語全体が日付表記（2025/4/1, 2025/04/01, 2025年4月1日等）の場合は、
+     *   2025/04/10 等への部分一致誤ヒットを防ぐためゼロ埋め形式（2025/04/01）のみで検索する。
+     *   除外語（-2025/4/1）にも同様に適用される。
+     * ・空白を含まない通常語は content と content_compact のOR検索でセル内改行・全角スペースを吸収する。
+     * </p>
      */
     private Query buildKeywordClause(String keyword) {
-        Query normalQ = queryBuilder.createPhraseQuery(ExcelIncrementalIndexer.FIELD_CONTENT, keyword);
-        if (containsAnyWhitespace(keyword)) {
+        String effectiveKw = keyword;
+        String canonicalDate = tryCanonicalPaddedDate(keyword);
+        if (canonicalDate != null) {
+            effectiveKw = canonicalDate;
+        }
+
+        Query normalQ = queryBuilder.createPhraseQuery(ExcelIncrementalIndexer.FIELD_CONTENT, effectiveKw);
+        if (containsAnyWhitespace(effectiveKw)) {
             return normalQ;
         }
-        Query compactQ = queryBuilder.createPhraseQuery(ExcelIncrementalIndexer.FIELD_CONTENT_COMPACT, keyword);
+        Query compactQ = queryBuilder.createPhraseQuery(ExcelIncrementalIndexer.FIELD_CONTENT_COMPACT, effectiveKw);
         if (normalQ == null) {
             return compactQ;
         }
@@ -708,6 +718,24 @@ public class ExcelFastSearcher {
         orBuilder.add(compactQ, BooleanClause.Occur.SHOULD);
         orBuilder.setMinimumNumberShouldMatch(1);
         return orBuilder.build();
+    }
+
+    /**
+     * 検索語全体が日付表記であればゼロ埋め正規化形式（YYYY/MM/DD）へ変換する。日付でなければ null を返す。
+     */
+    private static String tryCanonicalPaddedDate(String keyword) {
+        if (keyword == null) {
+            return null;
+        }
+        String norm = JapaneseExcelAnalyzer.normalizeText(keyword).trim();
+        Matcher m = DATE_QUERY_PATTERN.matcher(norm);
+        if (!m.matches()) {
+            return null;
+        }
+        String year = m.group(1);
+        int month = Integer.parseInt(m.group(2));
+        int day = Integer.parseInt(m.group(3));
+        return String.format(Locale.ROOT, "%s/%02d/%02d", year, Integer.valueOf(month), Integer.valueOf(day));
     }
 
     private void addTypeAndDirectoryFilters(BooleanQuery.Builder boolBuilder) {
@@ -1222,6 +1250,8 @@ public class ExcelFastSearcher {
         StringBuilder compactBuilder = new StringBuilder(original.length());
         List<Integer> compactStartMap = new ArrayList<Integer>(original.length());
         List<Integer> compactEndMap = new ArrayList<Integer>(original.length());
+        boolean compactPendingSpace = false;
+        char compactLastNonSpace = 0;
 
         int i = 0;
         while (i < original.length()) {
@@ -1239,10 +1269,24 @@ public class ExcelFastSearcher {
                 normBuilder.append(nc);
                 startMap.add(Integer.valueOf(clusterStart));
                 endMap.add(Integer.valueOf(clusterEnd));
-                if (!isIgnorableSpace(nc)) {
+                if (isIgnorableSpace(nc)) {
+                    if (compactBuilder.length() > 0) {
+                        compactPendingSpace = true;
+                    }
+                } else {
+                    if (compactPendingSpace) {
+                        // 空白の前後が共に数字の場合は日付や数値の粘着誤ハイライトを防ぐため区切りを挿入
+                        if (isAsciiDigit(compactLastNonSpace) && isAsciiDigit(nc)) {
+                            compactBuilder.append(XlsxShapeExtractor.CELL_BOUNDARY_SEP);
+                            compactStartMap.add(Integer.valueOf(clusterStart));
+                            compactEndMap.add(Integer.valueOf(clusterStart));
+                        }
+                        compactPendingSpace = false;
+                    }
                     compactBuilder.append(nc);
                     compactStartMap.add(Integer.valueOf(clusterStart));
                     compactEndMap.add(Integer.valueOf(clusterEnd));
+                    compactLastNonSpace = nc;
                 }
             }
         }
@@ -1254,6 +1298,7 @@ public class ExcelFastSearcher {
         int firstMatchOrigPos = -1;
 
         for (String kw : keywords) {
+            boolean isWholeDateQuery = tryCanonicalPaddedDate(kw) != null;
             List<String> kwVariants = expandQueryDateVariants(kw);
             for (String kwItem : kwVariants) {
                 String normKw = JapaneseExcelAnalyzer.normalizeText(kwItem).toLowerCase(Locale.ROOT);
@@ -1267,9 +1312,15 @@ public class ExcelFastSearcher {
                     if (found < 0) {
                         break;
                     }
+                    int matchEndPos = found + normKw.length();
+                    // 日付検索時は "2025/4/1" が "2025/4/10" の先頭に誤一致しないよう直後数字を除外
+                    if (isWholeDateQuery && isDateBoundaryViolation(normText, found, matchEndPos)) {
+                        searchFrom = found + 1;
+                        continue;
+                    }
                     foundNormal = true;
                     int origStart = startMap.get(found).intValue();
-                    int origEnd = endMap.get(found + normKw.length() - 1).intValue();
+                    int origEnd = endMap.get(matchEndPos - 1).intValue();
                     matchSpans.add(new int[] { origStart, origEnd });
                     if (firstMatchOrigPos < 0 || origStart < firstMatchOrigPos) {
                         firstMatchOrigPos = origStart;
@@ -1277,7 +1328,7 @@ public class ExcelFastSearcher {
                     for (int p = origStart; p < origEnd && p < highlightMask.length; p++) {
                         highlightMask[p] = true;
                     }
-                    searchFrom = found + normKw.length();
+                    searchFrom = matchEndPos;
                 }
 
                 // 通常テキストで見つからなかった場合（セル内改行・全角スペース跨ぎヒット）は圧縮テキスト上で位置特定
@@ -1288,8 +1339,13 @@ public class ExcelFastSearcher {
                         if (found < 0) {
                             break;
                         }
+                        int matchEndPos = found + normKw.length();
+                        if (isWholeDateQuery && isDateBoundaryViolation(compactText, found, matchEndPos)) {
+                            cFrom = found + 1;
+                            continue;
+                        }
                         int origStart = compactStartMap.get(found).intValue();
-                        int origEnd = compactEndMap.get(found + normKw.length() - 1).intValue();
+                        int origEnd = compactEndMap.get(matchEndPos - 1).intValue();
                         matchSpans.add(new int[] { origStart, origEnd });
                         if (firstMatchOrigPos < 0 || origStart < firstMatchOrigPos) {
                             firstMatchOrigPos = origStart;
@@ -1297,13 +1353,27 @@ public class ExcelFastSearcher {
                         for (int p = origStart; p < origEnd && p < highlightMask.length; p++) {
                             highlightMask[p] = true;
                         }
-                        cFrom = found + normKw.length();
+                        cFrom = matchEndPos;
                     }
                 }
             }
         }
 
         return new MatchAnalysis(highlightMask, firstMatchOrigPos, matchSpans);
+    }
+
+    private static boolean isDateBoundaryViolation(String text, int start, int end) {
+        if (start > 0 && isAsciiDigit(text.charAt(start - 1))) {
+            return true;
+        }
+        if (end < text.length() && isAsciiDigit(text.charAt(end))) {
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isAsciiDigit(char c) {
+        return c >= '0' && c <= '9';
     }
 
     /**
@@ -1334,7 +1404,7 @@ public class ExcelFastSearcher {
         }
     }
 
-    private static String buildHighlightedSnippet(
+    static String buildHighlightedSnippet(
             String original,
             List<String> keywords,
             int maxLen,

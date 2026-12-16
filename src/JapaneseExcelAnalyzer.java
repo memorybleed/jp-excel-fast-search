@@ -85,21 +85,40 @@ public class JapaneseExcelAnalyzer extends Analyzer {
 
     /**
      * セル内の改行・半角スペース・全角スペース等を除去し、空白無視の圧縮文字列を生成する。
-     * セル境界の誤結合を防ぐため、本メソッドはセル単体文字列に対して適用すること。
+     * <p>
+     * ただし空白の前後がいずれも数字（全角数字含む）の場合は、日付や数値の粘着誤結合
+     * （例: "2025/4/1 9:00" → "2025/4/19:00"）を防ぐため U+001F 区切りを挿入する。
+     * </p>
      */
     public static String stripIntraCellWhitespace(String text) {
         if (text == null || text.isEmpty()) {
             return "";
         }
         StringBuilder sb = new StringBuilder(text.length());
+        boolean pendingSpace = false;
+        char lastNonSpace = 0;
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
             if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\u3000' || c == '\u00A0') {
+                if (sb.length() > 0) {
+                    pendingSpace = true;
+                }
                 continue;
             }
+            if (pendingSpace) {
+                if (isDecimalDigitChar(lastNonSpace) && isDecimalDigitChar(c)) {
+                    sb.append('\u001F');
+                }
+                pendingSpace = false;
+            }
             sb.append(c);
+            lastNonSpace = c;
         }
         return sb.toString();
+    }
+
+    private static boolean isDecimalDigitChar(char c) {
+        return (c >= '0' && c <= '9') || (c >= '\uFF10' && c <= '\uFF19');
     }
 
     /**

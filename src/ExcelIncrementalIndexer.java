@@ -121,11 +121,14 @@ public class ExcelIncrementalIndexer {
     public static final String SORT_ORDER = "sort_order";
     public static final String DV_FILE_PATH = "dv_file_path";
 
-    /** インデックススキーマバージョン（構造変更時にインクリメントし自動全量再構築をトリガー） */
-    public static final int INDEX_SCHEMA_VERSION = 2;
+    /** インデックススキーマバージョン（構造・圧縮形式変更時にインクリメントし自動全量再構築をトリガー） */
+    public static final int INDEX_SCHEMA_VERSION = 3;
 
     /** manifest.dat のスキーマバージョンヘッダ接頭辞 */
     private static final String SCHEMA_HEADER_PREFIX = "# schema_version=";
+
+    /** 部分失敗ファイルの再試行＆削除検知用センチネルフィンガープリント（lastModified=-1, fileSize=-1） */
+    private static final FileFingerprint RETRY_FINGERPRINT = new FileFingerprint(-1L, -1L);
 
     /** アイテム種別コード */
     public static final String TYPE_CELL = XlsxShapeExtractor.TYPE_CELL;
@@ -503,6 +506,17 @@ public class ExcelIncrementalIndexer {
             recreateWholeIndex = false;
         }
 
+        // スキーマ不一致かつ OpenMode.CREATE で全再構築していない場合は旧バージョン番号を保持し、
+        // 次回全ルート到達時に自動全量再構築が確実に発動するようにする
+        final int schemaVersionToSave;
+        if (recreateWholeIndex || (!manifestMeta.existed && !hasExistingLuceneSegments)) {
+            schemaVersionToSave = INDEX_SCHEMA_VERSION;
+        } else if (schemaMismatch) {
+            schemaVersionToSave = manifestMeta.schemaVersion;
+        } else {
+            schemaVersionToSave = INDEX_SCHEMA_VERSION;
+        }
+
         if (recreateWholeIndex) {
             manifest.clear();
             logger.info("全再構築モード（OpenMode.CREATE）でインデックスを初期化します");
@@ -607,10 +621,10 @@ public class ExcelIncrementalIndexer {
                                 if (res.addedDocs < 0) {
                                     errorCount.incrementAndGet();
                                 } else if (res.partialFailure) {
-                                    // セル・ファイル名のインデックスは保持しつつ部分失敗として計上（次回再試行対象）
+                                    // セル・ファイル名のインデックスを保持しつつ、次回再試行＆削除検知用に -1,-1 で登録
                                     partialErrorCount.incrementAndGet();
                                     totalDocsAdded.addAndGet(res.addedDocs);
-                                    manifest.remove(filePathStr);
+                                    manifest.put(filePathStr, RETRY_FINGERPRINT);
                                 } else {
                                     manifest.put(filePathStr, fp);
                                     successCount.incrementAndGet();
@@ -628,7 +642,7 @@ public class ExcelIncrementalIndexer {
                             } finally {
                                 int done = processedCount.incrementAndGet();
                                 if (done % CHECKPOINT_INTERVAL == 0) {
-                                    checkpoint(activeWriter, manifestPath, manifest, done, totalTargets);
+                                    checkpoint(activeWriter, manifestPath, manifest, schemaVersionToSave, done, totalTargets);
                                 }
                                 if (sleepMs > 0L) {
                                     try {
@@ -655,7 +669,7 @@ public class ExcelIncrementalIndexer {
             // 6. 最終コミットとマニフェスト保存
             synchronized (commitLock) {
                 writer.commit();
-                saveManifest(manifestPath, manifest);
+                saveManifest(manifestPath, manifest, schemaVersionToSave);
             }
 
             long elapsedSec = (System.currentTimeMillis() - startTime) / 1000L;
@@ -713,12 +727,13 @@ public class ExcelIncrementalIndexer {
             IndexWriter writer,
             Path manifestPath,
             Map<String, FileFingerprint> manifest,
+            int schemaVersionToSave,
             int done,
             int total) {
         synchronized (commitLock) {
             try {
                 writer.commit();
-                saveManifest(manifestPath, manifest);
+                saveManifest(manifestPath, manifest, schemaVersionToSave);
                 logger.info("途中コミット完了: " + done + " / " + total + " ファイル");
             } catch (IOException e) {
                 logger.warn("途中コミットに失敗しました: " + e.getMessage());
@@ -1221,11 +1236,9 @@ public class ExcelIncrementalIndexer {
             if (formatListener != null) {
                 int fmtIdx = formatListener.getFormatIndex(cell);
                 String fmtStr = formatListener.getFormatString(cell);
-                if (isDateCellFormat(fmtIdx, fmtStr)) {
-                    String formatted = formatXlsDateOrTime(value, use1904DateWindowing);
-                    if (formatted != null) {
-                        return formatted;
-                    }
+                String formatted = formatByExcelNumberFormat(fmtIdx, fmtStr, value, use1904DateWindowing);
+                if (formatted != null) {
+                    return formatted;
                 }
             }
             return formatNumber(value);
@@ -1235,14 +1248,30 @@ public class ExcelIncrementalIndexer {
             if (formatListener != null && xfIdx >= 0 && xfIdx < xfFormatIndices.size()) {
                 int fmtIdx = xfFormatIndices.get(xfIdx).intValue();
                 String fmtStr = formatListener.getFormatString(fmtIdx);
-                if (isDateCellFormat(fmtIdx, fmtStr)) {
-                    String formatted = formatXlsDateOrTime(value, use1904DateWindowing);
-                    if (formatted != null) {
-                        return formatted;
-                    }
+                String formatted = formatByExcelNumberFormat(fmtIdx, fmtStr, value, use1904DateWindowing);
+                if (formatted != null) {
+                    return formatted;
                 }
             }
             return formatNumber(value);
+        }
+
+        private static String formatByExcelNumberFormat(int fmtIdx, String fmtStr, double value, boolean use1904) {
+            if (fmtIdx == 0 || fmtIdx == 49) {
+                return null;
+            }
+            XlsxShapeExtractor.NumberFormatKind kind = XlsxShapeExtractor.classifyExcelFormat(fmtIdx, fmtStr);
+            if (kind == XlsxShapeExtractor.NumberFormatKind.ELAPSED_HM) {
+                return XlsxShapeExtractor.formatExcelElapsedHours(value, false);
+            }
+            if (kind == XlsxShapeExtractor.NumberFormatKind.ELAPSED_HMS) {
+                return XlsxShapeExtractor.formatExcelElapsedHours(value, true);
+            }
+            if (kind == XlsxShapeExtractor.NumberFormatKind.DATE
+                    || (fmtStr != null && DateUtil.isADateFormat(fmtIdx, fmtStr))) {
+                return formatXlsDateOrTime(value, use1904);
+            }
+            return null;
         }
 
         private static String formatXlsDateOrTime(double value, boolean use1904) {
@@ -1257,16 +1286,6 @@ public class ExcelIncrementalIndexer {
                 }
             }
             return null;
-        }
-
-        private static boolean isDateCellFormat(int fmtIdx, String fmtStr) {
-            if (fmtIdx == 0 || fmtIdx == 49) {
-                return false;
-            }
-            if (XlsxShapeExtractor.isExcelDateFormat(fmtIdx, fmtStr)) {
-                return true;
-            }
-            return fmtStr != null && DateUtil.isADateFormat(fmtIdx, fmtStr);
         }
 
         private void handleBof(BOFRecord bof) {
@@ -1518,11 +1537,12 @@ public class ExcelIncrementalIndexer {
         return meta;
     }
 
-    private void saveManifest(Path manifestPath, Map<String, FileFingerprint> manifest) throws IOException {
+    private void saveManifest(Path manifestPath, Map<String, FileFingerprint> manifest, int schemaVersion)
+            throws IOException {
         Path tmpPath = manifestPath.resolveSibling(MANIFEST_FILE_NAME + ".tmp");
         try (BufferedWriter writer = new BufferedWriter(
                 new OutputStreamWriter(new FileOutputStream(tmpPath.toFile()), StandardCharsets.UTF_8))) {
-            writer.write(SCHEMA_HEADER_PREFIX + INDEX_SCHEMA_VERSION);
+            writer.write(SCHEMA_HEADER_PREFIX + schemaVersion);
             writer.newLine();
             writer.write("# path\tlastModified\tfileSize");
             writer.newLine();

@@ -44,9 +44,13 @@ public class SelfTest {
             testAppConfigQuotePreservation(tempRoot);
             testNegatedQuotedPhraseParsing();
             testEndToEndIndexingAndSearch(tempRoot);
+            testDateNoFalsePositive(tempRoot);
+            testTextDateWithTimeNewlineAndFullwidth(tempRoot);
             testReloadInvalidatesOldSearchResult(tempRoot);
             testPartialScanFailureBlocksFullCreate(tempRoot);
             testSchemaVersionAutoRebuildAndOfflineGuard(tempRoot);
+            testSchemaVersionPreservedOnPartialUpdate(tempRoot);
+            testPartialFailureRetryAndDeletionCleanup(tempRoot);
             testConfigModeCleansRemovedRoot(tempRoot);
         } finally {
             deleteRecursively(tempRoot.toFile());
@@ -74,6 +78,15 @@ public class SelfTest {
                 XlsxShapeExtractor.isExcelDateFormat(166, "ggge\"年\"m\"月\"d\"日\""), "166/wareki");
         assertTrue("時刻書式 h:mm は日時と判定",
                 XlsxShapeExtractor.isExcelDateFormat(167, "h:mm"), "167/time");
+        assertTrue("累計時間書式 [h]:mm は ELAPSED_HM と判定",
+                XlsxShapeExtractor.classifyExcelFormat(168, "[h]:mm") == XlsxShapeExtractor.NumberFormatKind.ELAPSED_HM,
+                "168/[h]:mm");
+        assertTrue("累計時間書式 [h]:mm:ss は ELAPSED_HMS と判定",
+                XlsxShapeExtractor.classifyExcelFormat(169, "[h]:mm:ss") == XlsxShapeExtractor.NumberFormatKind.ELAPSED_HMS,
+                "169/[h]:mm:ss");
+        assertTrue("内蔵書式 46 は ELAPSED_HMS と判定",
+                XlsxShapeExtractor.classifyExcelFormat(46, null) == XlsxShapeExtractor.NumberFormatKind.ELAPSED_HMS,
+                "46/[h]:mm:ss");
     }
 
     /**
@@ -165,14 +178,14 @@ public class SelfTest {
             String manifestText = new String(
                     Files.readAllBytes(indexDir.resolve(ExcelIncrementalIndexer.MANIFEST_FILE_NAME)),
                     StandardCharsets.UTF_8);
-            assertTrue("manifest.dat に schema_version=2 が記録される",
+            assertTrue("manifest.dat に schema_version=" + ExcelIncrementalIndexer.INDEX_SCHEMA_VERSION + " が記録される",
                     manifestText.contains("# schema_version=" + ExcelIncrementalIndexer.INDEX_SCHEMA_VERSION),
                     "manifest=" + manifestText);
             assertTrue("破損シートは manifest.dat へ登録されない",
                     !manifestText.contains("破損シート.xlsx"),
                     "manifest=" + manifestText);
-            assertTrue("部分失敗ファイルは再試行のため manifest.dat へ完了登録されない",
-                    !manifestText.contains("附属破損ブック.xlsx"),
+            assertTrue("部分失敗ファイルは再試行・削除検知用に -1,-1 で manifest.dat へ登録される",
+                    manifestText.contains("附属破損ブック.xlsx\t-1\t-1"),
                     "manifest=" + manifestText);
 
             // 単一フォルダ一時指定（partialTargetOverride=true）で他フォルダが削除されないこと
@@ -245,9 +258,11 @@ public class SelfTest {
                         "location=" + hDate.location);
             }
 
-            // 指摘6: 1未満の時刻値（.xlsx 0.375 -> 09:00, .xls 0.5625 -> 13:30）
+            // 指摘6 & オプション: 1未満の時刻値と累計時間 [h]:mm / [h]:mm:ss（重複しない別時刻で検証）
             assertHitCount(".xlsx時刻(0.375 -> 09:00)がヒット", searcher, "09:00", 1);
             assertHitCount(".xls時刻(0.5625 -> 13:30)がヒット", searcher, "13:30", 1);
+            assertHitCount(".xlsx累計時間([h]:mm 1.0625 -> 25:30)がヒット", searcher, "25:30", 1);
+            assertHitCount(".xls累計時間([h]:mm:ss -> 27:45:15)がヒット", searcher, "27:45:15", 1);
 
             // グラフ・SmartArt・ファイル名
             assertHitCount(".xlsxグラフタイトルが検索ヒット", searcher, "売上推移グラフ", 1);
@@ -306,6 +321,253 @@ public class SelfTest {
                     "hits=" + rFileNeg.getFetchedCount());
         } finally {
             fileScopeSearcher.close();
+        }
+    }
+
+    /**
+     * 追加指摘1: 2025/4/1 検索時に 2025/04/10 や 2025/04/19 へ誤ヒットしないこと、
+     * および除外語 -2025/4/1 でも 4/10・4/19 が誤除外されないことを検証する。
+     */
+    private static void testDateNoFalsePositive(Path tempRoot) throws Exception {
+        Path docsDir = tempRoot.resolve("date_precision_docs");
+        Path indexDir = tempRoot.resolve("date_precision_index");
+        Files.createDirectories(docsDir);
+
+        Path dateFile = docsDir.resolve("dates.xlsx");
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(dateFile.toFile()))) {
+            writeZipEntry(zos, "xl/workbook.xml",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                            + "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\""
+                            + " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+                            + "<sheets><sheet name=\"日程\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"
+                            + "</workbook>");
+            writeZipEntry(zos, "xl/_rels/workbook.xml.rels",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                            + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                            + "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>"
+                            + "</Relationships>");
+            writeZipEntry(zos, "xl/styles.xml",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                            + "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+                            + "<cellXfs count=\"2\"><xf numFmtId=\"0\"/><xf numFmtId=\"14\"/></cellXfs>"
+                            + "</styleSheet>");
+            // 45748=2025/04/01, 45749=2025/04/02, 45757=2025/04/10, 45766=2025/04/19
+            writeZipEntry(zos, "xl/worksheets/sheet1.xml",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                            + "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+                            + "<sheetData>"
+                            + "<row r=\"1\"><c r=\"A1\" s=\"1\"><v>45748</v></c><c r=\"B1\" t=\"inlineStr\"><is><t>日程行</t></is></c></row>"
+                            + "<row r=\"2\"><c r=\"A2\" s=\"1\"><v>45749</v></c><c r=\"B2\" t=\"inlineStr\"><is><t>日程行</t></is></c></row>"
+                            + "<row r=\"3\"><c r=\"A3\" s=\"1\"><v>45757</v></c><c r=\"B3\" t=\"inlineStr\"><is><t>日程行</t></is></c></row>"
+                            + "<row r=\"4\"><c r=\"A4\" s=\"1\"><v>45766</v></c><c r=\"B4\" t=\"inlineStr\"><is><t>日程行</t></is></c></row>"
+                            + "</sheetData>"
+                            + "</worksheet>");
+        }
+
+        ExcelIncrementalIndexer.Logger logger = new ExcelIncrementalIndexer.Logger(null);
+        try {
+            new ExcelIncrementalIndexer(
+                    Collections.singletonList(docsDir),
+                    Collections.<String>emptyList(),
+                    Collections.<String>emptyList(),
+                    indexDir, 1, 0L, true, false, logger).run();
+        } finally {
+            logger.close();
+        }
+
+        ExcelFastSearcher searcher = new ExcelFastSearcher(
+                indexDir, 100, 100, 160, "ALL", ExcelFastSearcher.SearchScope.ROW,
+                false, Collections.<String>emptyList(), Collections.<String>emptyList(),
+                tempRoot, "out", ExcelFastSearcher.ExportKeywordMode.NONE);
+        try {
+            searcher.open();
+            assertHitCount("2025/4/1 は 4/10・4/19 に誤ヒットせず1件のみ", searcher, "2025/4/1", 1);
+            assertHitCount("2025/04/01 も1件のみ", searcher, "2025/04/01", 1);
+            assertHitCount("2025年4月1日 も1件のみ", searcher, "2025年4月1日", 1);
+            assertHitCount("除外語 -2025/4/1 で 4/2・4/10・4/19 の3件が残る", searcher, "日程行 -2025/4/1", 3);
+        } finally {
+            searcher.close();
+        }
+    }
+
+    /**
+     * 文字日付＋時刻／改行／全角日付の漏検および粘着誤ヒット（4/19化）がないことを検証する。
+     */
+    private static void testTextDateWithTimeNewlineAndFullwidth(Path tempRoot) throws Exception {
+        // 1) analyzeMatches / ハイライトで "2025/4/1 9" が 2025/4/19 として誤ハイライトされないこと
+        String noFalseHl = ExcelFastSearcher.buildHighlightedSnippet(
+                "2025/4/1 9", Collections.singletonList("2025/4/19"), 160, false);
+        assertTrue("\"2025/4/1 9\" を 2025/4/19 で誤ハイライトしない",
+                !noFalseHl.contains("【"), "snippet=" + noFalseHl);
+        String okHl = ExcelFastSearcher.buildHighlightedSnippet(
+                "2025/4/1 9:00", Collections.singletonList("2025/4/1"), 160, false);
+        assertTrue("\"2025/4/1 9:00\" を 2025/4/1 で正しくハイライトする",
+                okHl.contains("【2025/4/1】"), "snippet=" + okHl);
+
+        // 2) 各文字日付パターンを別々のファイルへ格納し、2025/4/1=1件・2025/4/19=0件を個別検証
+        String[][] cases = new String[][] {
+                { "space_9", "2025/4/1 9:00" },
+                { "newline_9", "2025/4/1\n9:00" },
+                { "space_10", "2025/4/1 10:00" },
+                { "fullwidth", "２０２５／４／１" }
+        };
+
+        ExcelIncrementalIndexer.Logger logger = new ExcelIncrementalIndexer.Logger(null);
+        try {
+            for (String[] tc : cases) {
+                String label = tc[0];
+                String cellText = tc[1];
+                Path caseDir = tempRoot.resolve("textdate_dir_" + label);
+                Path caseIdx = tempRoot.resolve("textdate_idx_" + label);
+                Files.createDirectories(caseDir);
+                createSimpleXlsx(caseDir.resolve(label + ".xlsx"), cellText);
+
+                new ExcelIncrementalIndexer(
+                        Collections.singletonList(caseDir),
+                        Collections.<String>emptyList(),
+                        Collections.<String>emptyList(),
+                        caseIdx, 1, 0L, true, false, logger).run();
+
+                ExcelFastSearcher searcher = new ExcelFastSearcher(
+                        caseIdx, 100, 100, 160, "ALL", ExcelFastSearcher.SearchScope.ROW,
+                        false, Collections.<String>emptyList(), Collections.<String>emptyList(),
+                        tempRoot, "out", ExcelFastSearcher.ExportKeywordMode.NONE);
+                try {
+                    searcher.open();
+                    assertHitCount("文字日付[" + label + "] 2025/4/1 が1件ヒット", searcher, "2025/4/1", 1);
+                    assertHitCount("文字日付[" + label + "] 2025/4/19 は0件", searcher, "2025/4/19", 0);
+                } finally {
+                    searcher.close();
+                }
+            }
+        } finally {
+            logger.close();
+        }
+    }
+
+    /**
+     * 追加指摘2: v2 旧スキーマ状態で --target により B のみ局部更新した場合、
+     * manifest.dat の schema_version が現行バージョンへ誤昇格せず v2 を保持し、
+     * 次回通常実行時に A も含めて自動全量再構築されることを検証する。
+     */
+    private static void testSchemaVersionPreservedOnPartialUpdate(Path tempRoot) throws Exception {
+        Path dirA = tempRoot.resolve("sv_dirA");
+        Path dirB = tempRoot.resolve("sv_dirB");
+        Path indexDir = tempRoot.resolve("sv_index");
+        Files.createDirectories(dirA);
+        Files.createDirectories(dirB);
+
+        Path fileA = dirA.resolve("docA.xlsx");
+        Path fileB = dirB.resolve("docB.xlsx");
+        createSimpleXlsx(fileA, "ディレクトリA本文");
+        createSimpleXlsx(fileB, "ディレクトリB本文");
+
+        ExcelIncrementalIndexer.Logger logger = new ExcelIncrementalIndexer.Logger(null);
+        try {
+            // 初回構築
+            new ExcelIncrementalIndexer(
+                    Arrays.asList(dirA, dirB),
+                    Collections.<String>emptyList(),
+                    Collections.<String>emptyList(),
+                    indexDir, 1, 0L, true, false, logger).run();
+
+            // manifest.dat を旧スキーマ v2 へ書き換え（現行は v3）
+            Path manifestPath = indexDir.resolve(ExcelIncrementalIndexer.MANIFEST_FILE_NAME);
+            String v2Manifest = "# schema_version=2\n# path\tlastModified\tfileSize\n"
+                    + fileA.toAbsolutePath().normalize().toString() + "\t"
+                    + fileA.toFile().lastModified() + "\t" + fileA.toFile().length() + "\n"
+                    + fileB.toAbsolutePath().normalize().toString() + "\t"
+                    + fileB.toFile().lastModified() + "\t" + fileB.toFile().length() + "\n";
+            Files.write(manifestPath, v2Manifest.getBytes(StandardCharsets.UTF_8));
+
+            // --target により dirB のみ局部更新（partialTargetOverride=true -> CREATE しない）
+            ExcelIncrementalIndexer.RunSummary partialSum = new ExcelIncrementalIndexer(
+                    Collections.singletonList(dirB),
+                    Collections.<String>emptyList(),
+                    Collections.<String>emptyList(),
+                    indexDir, 1, 0L, false, true, logger).run();
+            assertTrue("局部更新では OpenMode.CREATE を実行しない", !partialSum.usedCreateMode,
+                    "usedCreateMode=" + partialSum.usedCreateMode);
+
+            String afterPartialManifest = new String(Files.readAllBytes(manifestPath), StandardCharsets.UTF_8);
+            assertTrue("局部更新後の manifest.dat は旧バージョン(v2)を保持する",
+                    afterPartialManifest.contains("# schema_version=2"),
+                    "manifest=" + afterPartialManifest);
+
+            // 次回通常実行（dirA, dirB 両方）→ v2→v3 自動全量再構築が発動し A も再構築される
+            ExcelIncrementalIndexer.RunSummary fullSum = new ExcelIncrementalIndexer(
+                    Arrays.asList(dirA, dirB),
+                    Collections.<String>emptyList(),
+                    Collections.<String>emptyList(),
+                    indexDir, 1, 0L, false, false, logger).run();
+            assertTrue("次回通常実行で自動全量再構築が発動し A・B 両方が再構築される",
+                    fullSum.schemaRebuildTriggered && fullSum.usedCreateMode && fullSum.successFiles == 2,
+                    "triggered=" + fullSum.schemaRebuildTriggered
+                            + ", create=" + fullSum.usedCreateMode
+                            + ", success=" + fullSum.successFiles);
+
+            String afterFullManifest = new String(Files.readAllBytes(manifestPath), StandardCharsets.UTF_8);
+            assertTrue("全量再構築後は manifest.dat が現行スキーマ(v" + ExcelIncrementalIndexer.INDEX_SCHEMA_VERSION + ")へ更新される",
+                    afterFullManifest.contains("# schema_version=" + ExcelIncrementalIndexer.INDEX_SCHEMA_VERSION),
+                    "manifest=" + afterFullManifest);
+        } finally {
+            logger.close();
+        }
+    }
+
+    /**
+     * 追加指摘3: 附属XML破損による部分失敗ファイルが manifest に -1,-1 で登録され、
+     * 次回は再試行され、ファイル削除後の更新ではインデックスから完全に除去されることを検証する。
+     */
+    private static void testPartialFailureRetryAndDeletionCleanup(Path tempRoot) throws Exception {
+        Path docsDir = tempRoot.resolve("pf_docs");
+        Path indexDir = tempRoot.resolve("pf_index");
+        Files.createDirectories(docsDir);
+
+        Path brokenAux = docsDir.resolve("部分失敗対象.xlsx");
+        createBrokenAuxChartXlsx(brokenAux);
+
+        ExcelIncrementalIndexer.Logger logger = new ExcelIncrementalIndexer.Logger(null);
+        try {
+            // 1回目: 部分失敗（セル・ファイル名は登録済み、manifest に -1,-1）
+            ExcelIncrementalIndexer.RunSummary s1 = new ExcelIncrementalIndexer(
+                    Collections.singletonList(docsDir),
+                    Collections.<String>emptyList(),
+                    Collections.<String>emptyList(),
+                    indexDir, 1, 0L, true, false, logger).run();
+            assertTrue("1回目: 部分失敗1件", s1.partialErrorFiles == 1, "partial=" + s1.partialErrorFiles);
+
+            // 2回目（ファイル変更なし）: -1,-1 のため自動で再試行される
+            ExcelIncrementalIndexer.RunSummary s2 = new ExcelIncrementalIndexer(
+                    Collections.singletonList(docsDir),
+                    Collections.<String>emptyList(),
+                    Collections.<String>emptyList(),
+                    indexDir, 1, 0L, false, false, logger).run();
+            assertTrue("2回目: 部分失敗ファイルが自動で再試行される", s2.partialErrorFiles == 1,
+                    "partial=" + s2.partialErrorFiles);
+
+            // ファイル削除後に3回目実行 → 削除検知により Lucene インデックスから完全除去される
+            Files.delete(brokenAux);
+            ExcelIncrementalIndexer.RunSummary s3 = new ExcelIncrementalIndexer(
+                    Collections.singletonList(docsDir),
+                    Collections.<String>emptyList(),
+                    Collections.<String>emptyList(),
+                    indexDir, 1, 0L, false, false, logger).run();
+            assertTrue("削除後更新: 削除件数1件", s3.deletedFiles == 1, "deleted=" + s3.deletedFiles);
+        } finally {
+            logger.close();
+        }
+
+        ExcelFastSearcher searcher = new ExcelFastSearcher(
+                indexDir, 100, 100, 160, "ALL", ExcelFastSearcher.SearchScope.ROW,
+                false, Collections.<String>emptyList(), Collections.<String>emptyList(),
+                tempRoot, "out", ExcelFastSearcher.ExportKeywordMode.NONE);
+        try {
+            searcher.open();
+            assertHitCount("削除済み部分失敗ファイルのセル本文は0件", searcher, "附属破損セル保持確認", 0);
+            assertHitCount("削除済み部分失敗ファイルのファイル名は0件", searcher, "部分失敗対象", 0);
+        } finally {
+            searcher.close();
         }
     }
 
@@ -468,7 +730,7 @@ public class SelfTest {
                     offlineSum.schemaRebuildTriggered && !offlineSum.usedCreateMode,
                     "triggered=" + offlineSum.schemaRebuildTriggered + ", create=" + offlineSum.usedCreateMode);
 
-            // 2) 全フォルダ到達可能状態で実行 → 自動全量再構築が発動し schema_version=2 へ更新
+            // 2) 全フォルダ到達可能状態で実行 → 自動全量再構築が発動し現行スキーマ(v3)へ更新
             ExcelIncrementalIndexer onlineRun = new ExcelIncrementalIndexer(
                     Collections.singletonList(docsDir),
                     Collections.<String>emptyList(),
@@ -571,17 +833,19 @@ public class SelfTest {
             writeZipEntry(zos, "xl/styles.xml",
                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
                             + "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
-                            + "<numFmts count=\"3\">"
+                            + "<numFmts count=\"4\">"
                             + "<numFmt numFmtId=\"164\" formatCode=\"General\"/>"
                             + "<numFmt numFmtId=\"165\" formatCode=\"General&quot;件&quot;\"/>"
                             + "<numFmt numFmtId=\"166\" formatCode=\"h:mm\"/>"
+                            + "<numFmt numFmtId=\"167\" formatCode=\"[h]:mm\"/>"
                             + "</numFmts>"
-                            + "<cellXfs count=\"5\">"
+                            + "<cellXfs count=\"6\">"
                             + "<xf numFmtId=\"0\"/>"
                             + "<xf numFmtId=\"14\"/>"
                             + "<xf numFmtId=\"164\"/>"
                             + "<xf numFmtId=\"165\"/>"
                             + "<xf numFmtId=\"166\"/>"
+                            + "<xf numFmtId=\"167\"/>"
                             + "</cellXfs>"
                             + "</styleSheet>");
             writeZipEntry(zos, "xl/sharedStrings.xml",
@@ -604,7 +868,7 @@ public class SelfTest {
                             + "<row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c></row>"
                             + "<row r=\"2\"><c r=\"B2\" t=\"s\"><v>2</v></c><c r=\"C2\" t=\"s\"><v>3</v></c></row>"
                             + "<row r=\"3\"><c r=\"A3\" s=\"1\"><v>45748</v></c><c r=\"B3\" t=\"s\"><v>4</v></c></row>"
-                            + "<row r=\"4\"><c r=\"A4\" t=\"s\"><v>5</v></c><c r=\"B4\" s=\"4\"><v>0.375</v></c></row>"
+                            + "<row r=\"4\"><c r=\"A4\" t=\"s\"><v>5</v></c><c r=\"B4\" s=\"4\"><v>0.375</v></c><c r=\"C4\" s=\"5\"><v>1.0625</v></c></row>"
                             + "<row r=\"5\"><c r=\"A5\" t=\"s\"><v>6</v></c></row>"
                             + "<row r=\"6\"><c r=\"A6\" t=\"s\"><v>7</v></c></row>"
                             + "<row r=\"7\"><c r=\"A7\" s=\"2\"><v>45000</v></c><c r=\"B7\" s=\"3\"><v>45001</v></c></row>"
@@ -742,13 +1006,19 @@ public class SelfTest {
             comment.setString(new HSSFRichTextString("旧形式セル注釈メモ"));
             row1.createCell(1).setCellComment(comment);
 
-            // Row 2: 時刻セル (0.5625 = 13:30)
+            // Row 2: 時刻セル (0.5625 = 13:30) および 累計時間セル ([h]:mm:ss = 27:45:15)
             HSSFRow row2 = sheet.createRow(2);
             HSSFCell timeCell = row2.createCell(0);
             timeCell.setCellValue(0.5625);
             HSSFCellStyle timeStyle = wb.createCellStyle();
             timeStyle.setDataFormat(wb.getCreationHelper().createDataFormat().getFormat("hh:mm"));
             timeCell.setCellStyle(timeStyle);
+
+            HSSFCell elapsedCell = row2.createCell(1);
+            elapsedCell.setCellValue((27.0 * 3600.0 + 45.0 * 60.0 + 15.0) / 86400.0);
+            HSSFCellStyle elapsedStyle = wb.createCellStyle();
+            elapsedStyle.setDataFormat(wb.getCreationHelper().createDataFormat().getFormat("[h]:mm:ss"));
+            elapsedCell.setCellStyle(elapsedStyle);
 
             // Row 3: デフォルト書式(General)の数値 (45000 / 42 / 1234.5)
             HSSFRow row3 = sheet.createRow(3);

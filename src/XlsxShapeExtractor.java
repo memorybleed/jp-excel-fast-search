@@ -165,6 +165,16 @@ public class XlsxShapeExtractor {
     }
 
     /**
+     * セル書式種別（通常数値・日付/時刻・累計時間 [h]:mm / [h]:mm:ss）。
+     */
+    public enum NumberFormatKind {
+        NORMAL,
+        DATE,
+        ELAPSED_HM,
+        ELAPSED_HMS
+    }
+
+    /**
      * workbook.xml の解析結果（シート順マップおよび1904日付系フラグ）。
      */
     private static final class WorkbookMeta {
@@ -275,10 +285,10 @@ public class XlsxShapeExtractor {
                 }
             }
 
-            // 4. セルデータのストリーミング抽出（styles.xml の日付書式対応含む）
+            // 4. セルデータのストリーミング抽出（styles.xml の日付・累計時間書式対応含む）
             if (includeCells && !orderedSheetPathToName.isEmpty()) {
                 List<String> sharedStrings = parseSharedStrings(zipFile, entryMap, xmlFactory);
-                List<Boolean> xfIsDateList = parseStylesDateFlags(zipFile, entryMap, xmlFactory);
+                List<NumberFormatKind> xfFormatKinds = parseStylesFormatKinds(zipFile, entryMap, xmlFactory);
                 for (Map.Entry<String, String> sheetEntry : orderedSheetPathToName.entrySet()) {
                     ZipEntry sheetZipEntry = entryMap.get(sheetEntry.getKey());
                     if (sheetZipEntry == null) {
@@ -289,7 +299,7 @@ public class XlsxShapeExtractor {
                             sheetZipEntry,
                             sheetEntry.getValue(),
                             sharedStrings,
-                            xfIsDateList,
+                            xfFormatKinds,
                             wbMeta.date1904,
                             xmlFactory,
                             consumer);
@@ -440,16 +450,16 @@ public class XlsxShapeExtractor {
     }
 
     /**
-     * xl/styles.xml を解析し、セル書式インデックス（s属性）が日付書式かどうかのリストを構築する。
+     * xl/styles.xml を解析し、セル書式インデックス（s属性）ごとの書式種別リストを構築する。
      */
-    private static List<Boolean> parseStylesDateFlags(
+    private static List<NumberFormatKind> parseStylesFormatKinds(
             ZipFile zipFile,
             Map<String, ZipEntry> entryMap,
             XMLInputFactory xmlFactory) throws IOException {
-        List<Boolean> xfIsDateList = new ArrayList<Boolean>();
+        List<NumberFormatKind> xfFormatKinds = new ArrayList<NumberFormatKind>();
         ZipEntry entry = entryMap.get("xl/styles.xml");
         if (entry == null) {
-            return xfIsDateList;
+            return xfFormatKinds;
         }
 
         Map<Integer, String> customNumFmts = new HashMap<Integer, String>();
@@ -475,7 +485,7 @@ public class XlsxShapeExtractor {
                         String numFmtIdStr = reader.getAttributeValue(null, "numFmtId");
                         int numFmtId = parseNonNegativeInt(numFmtIdStr, 0);
                         String customCode = customNumFmts.get(Integer.valueOf(numFmtId));
-                        xfIsDateList.add(Boolean.valueOf(isExcelDateFormat(numFmtId, customCode)));
+                        xfFormatKinds.add(classifyExcelFormat(numFmtId, customCode));
                     }
                 } else if (event == XMLStreamConstants.END_ELEMENT) {
                     if ("cellXfs".equals(reader.getLocalName())) {
@@ -488,36 +498,40 @@ public class XlsxShapeExtractor {
         } finally {
             closeQuietly(reader);
         }
-        return xfIsDateList;
+        return xfFormatKinds;
     }
 
     /**
-     * ExcelのnumFmtIdまたはカスタム書式文字列が日付・時刻書式かどうかを判定する。
-     * <p>
-     * "General" に含まれる "g" を和暦記号と誤判定しないよう、トークン検査前に
-     * "general"・引用符リテラル・エスケープ文字・角括弧タグを除外する。
-     * </p>
+     * ExcelのnumFmtIdおよびカスタム書式文字列を通常・日付/時刻・累計時間（[h]:mm / [h]:mm:ss）へ分類する。
      */
-    public static boolean isExcelDateFormat(int numFmtId, String formatCode) {
+    public static NumberFormatKind classifyExcelFormat(int numFmtId, String formatCode) {
         if (numFmtId == 0 || numFmtId == 49) {
-            // 0 = General（標準）, 49 = @（文字列）
-            return false;
+            return NumberFormatKind.NORMAL;
         }
+        // 内蔵書式46は [h]:mm:ss
+        if (numFmtId == 46) {
+            return NumberFormatKind.ELAPSED_HMS;
+        }
+
+        if (formatCode != null && !formatCode.isEmpty()) {
+            String section = stripQuotedAndEscaped(firstFormatSection(formatCode));
+            if (section.indexOf("[h]") >= 0 || section.indexOf("[hh]") >= 0) {
+                return section.indexOf('s') >= 0 ? NumberFormatKind.ELAPSED_HMS : NumberFormatKind.ELAPSED_HM;
+            }
+        }
+
         // 標準内蔵日付・時刻書式ID（27..36, 50..58 は日本語和暦・CJK日付書式）
         if ((numFmtId >= 14 && numFmtId <= 22)
                 || (numFmtId >= 27 && numFmtId <= 36)
-                || (numFmtId >= 45 && numFmtId <= 47)
+                || numFmtId == 45
+                || numFmtId == 47
                 || (numFmtId >= 50 && numFmtId <= 58)) {
-            return true;
+            return NumberFormatKind.DATE;
         }
         if (formatCode == null || formatCode.isEmpty()) {
-            return false;
+            return NumberFormatKind.NORMAL;
         }
-        String lower = formatCode.toLowerCase(Locale.ROOT);
-        int semi = lower.indexOf(';');
-        if (semi >= 0) {
-            lower = lower.substring(0, semi);
-        }
+        String lower = firstFormatSection(formatCode);
         StringBuilder cleaned = new StringBuilder(lower.length());
         boolean inQuotes = false;
         boolean inBrackets = false;
@@ -559,10 +573,66 @@ public class XlsxShapeExtractor {
                 || tokens.indexOf('月') >= 0
                 || tokens.indexOf('日') >= 0;
         if (hasDateToken) {
-            return true;
+            return NumberFormatKind.DATE;
         }
-        // 時刻書式（h:mm 等）
-        return tokens.indexOf('h') >= 0 && tokens.indexOf('m') >= 0;
+        if (tokens.indexOf('h') >= 0 && tokens.indexOf('m') >= 0) {
+            return NumberFormatKind.DATE;
+        }
+        return NumberFormatKind.NORMAL;
+    }
+
+    private static String firstFormatSection(String formatCode) {
+        String lower = formatCode.toLowerCase(Locale.ROOT);
+        int semi = lower.indexOf(';');
+        return semi >= 0 ? lower.substring(0, semi) : lower;
+    }
+
+    private static String stripQuotedAndEscaped(String s) {
+        StringBuilder sb = new StringBuilder(s.length());
+        boolean inQuotes = false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\\') {
+                i++;
+                continue;
+            }
+            if (c == '"') {
+                inQuotes = !inQuotes;
+                continue;
+            }
+            if (!inQuotes) {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
+     * ExcelのnumFmtIdまたはカスタム書式文字列が日付・時刻・累計時間書式かどうかを判定する。
+     */
+    public static boolean isExcelDateFormat(int numFmtId, String formatCode) {
+        return classifyExcelFormat(numFmtId, formatCode) != NumberFormatKind.NORMAL;
+    }
+
+    /**
+     * 累計時間シリアル値（例: 1.0625 → "25:30" / "25:30:00"）を総時間形式でフォーマットする。
+     */
+    public static String formatExcelElapsedHours(double serial, boolean includeSeconds) {
+        if (Double.isNaN(serial) || Double.isInfinite(serial) || serial < 0.0 || serial >= 100000.0) {
+            return null;
+        }
+        if (includeSeconds) {
+            long totalSeconds = Math.round(serial * 86400.0);
+            long hours = totalSeconds / 3600L;
+            long mins = (totalSeconds % 3600L) / 60L;
+            long secs = totalSeconds % 60L;
+            return String.format(Locale.ROOT, "%d:%02d:%02d",
+                    Long.valueOf(hours), Long.valueOf(mins), Long.valueOf(secs));
+        }
+        long totalMinutes = Math.round(serial * 1440.0);
+        long hours = totalMinutes / 60L;
+        long mins = totalMinutes % 60L;
+        return String.format(Locale.ROOT, "%d:%02d", Long.valueOf(hours), Long.valueOf(mins));
     }
 
     /**
@@ -642,34 +712,34 @@ public class XlsxShapeExtractor {
     }
 
     /**
-     * セル・図形内テキストに対して空白圧縮と日付表記ゆらぎ（2025/04/01 ⇔ 2025/4/1 ⇔ 2025年4月1日）
-     * を付与した圧縮検索文字列を構築する。
+     * セル・図形内テキストに対して空白圧縮と正規化日付（ゼロ埋め YYYY/MM/DD）を付与した
+     * 圧縮検索文字列を構築する。
+     * <p>
+     * 先に元テキストへ NFKC 正規化を行い【空白除去の前】に日付を抽出することで、
+     * "2025/4/1 9:00" の粘着誤認（4/19化）、"2025/4/1 10:00" の漏検、
+     * および全角日付 "２０２５／４／１" の漏検をすべて防止する。
+     * </p>
      */
     public static String buildCompactTextWithDateVariants(String rawText) {
-        String compact = JapaneseExcelAnalyzer.stripIntraCellWhitespace(rawText);
+        if (rawText == null || rawText.isEmpty()) {
+            return "";
+        }
+        String normalized = JapaneseExcelAnalyzer.normalizeText(rawText);
+        String compact = JapaneseExcelAnalyzer.stripIntraCellWhitespace(normalized);
         if (compact.isEmpty()) {
             return "";
         }
-        Matcher m = DATE_TEXT_PATTERN.matcher(compact);
+        Matcher m = DATE_TEXT_PATTERN.matcher(normalized);
         StringBuilder sb = null;
         while (m.find()) {
             String year = m.group(1);
             int month = Integer.parseInt(m.group(2));
             int day = Integer.parseInt(m.group(3));
             String padSlash = String.format(Locale.ROOT, "%s/%02d/%02d", year, Integer.valueOf(month), Integer.valueOf(day));
-            String unpadSlash = year + "/" + month + "/" + day;
-            String kanjiUnpad = year + "年" + month + "月" + day + "日";
-            String kanjiPad = String.format(Locale.ROOT, "%s年%02d月%02d日", year, Integer.valueOf(month), Integer.valueOf(day));
-            String isoHyphen = String.format(Locale.ROOT, "%s-%02d-%02d", year, Integer.valueOf(month), Integer.valueOf(day));
-
             if (sb == null) {
                 sb = new StringBuilder(compact);
             }
             appendVariantIfMissing(sb, compact, padSlash);
-            appendVariantIfMissing(sb, compact, unpadSlash);
-            appendVariantIfMissing(sb, compact, kanjiUnpad);
-            appendVariantIfMissing(sb, compact, kanjiPad);
-            appendVariantIfMissing(sb, compact, isoHyphen);
         }
         return sb != null ? sb.toString() : compact;
     }
@@ -752,7 +822,7 @@ public class XlsxShapeExtractor {
             ZipEntry entry,
             String sheetName,
             List<String> sharedStrings,
-            List<Boolean> xfIsDateList,
+            List<NumberFormatKind> xfFormatKinds,
             boolean date1904,
             XMLInputFactory xmlFactory,
             Consumer<ExtractedItem> consumer) throws IOException {
@@ -834,11 +904,11 @@ public class XlsxShapeExtractor {
                         inInlineStr = false;
                     } else if ("c".equals(localName)) {
                         if (inCell) {
-                            boolean isDateStyle = cellStyleIdx >= 0
-                                    && cellStyleIdx < xfIsDateList.size()
-                                    && Boolean.TRUE.equals(xfIsDateList.get(cellStyleIdx));
+                            NumberFormatKind fmtKind = (cellStyleIdx >= 0 && cellStyleIdx < xfFormatKinds.size())
+                                    ? xfFormatKinds.get(cellStyleIdx)
+                                    : NumberFormatKind.NORMAL;
                             String cellText = resolveCellValue(
-                                    cellType, cellBuffer.toString(), sharedStrings, isDateStyle, date1904);
+                                    cellType, cellBuffer.toString(), sharedStrings, fmtKind, date1904);
                             String cleaned = cleanControlWhitespace(cellText);
                             if (!cleaned.isEmpty()) {
                                 rowCells.add(new CellEntry(cellColLetters, cleaned));
@@ -879,7 +949,7 @@ public class XlsxShapeExtractor {
             String cellType,
             String rawValue,
             List<String> sharedStrings,
-            boolean isDateStyle,
+            NumberFormatKind fmtKind,
             boolean date1904) {
         if (rawValue == null || rawValue.isEmpty()) {
             return "";
@@ -898,12 +968,19 @@ public class XlsxShapeExtractor {
             return rawValue;
         }
         String trimmed = rawValue.trim();
-        if (isDateStyle) {
+        if (fmtKind != NumberFormatKind.NORMAL) {
             try {
                 double serial = Double.parseDouble(trimmed);
-                String formattedDate = formatExcelSerialDate(serial, date1904);
-                if (formattedDate != null) {
-                    return formattedDate;
+                String formatted;
+                if (fmtKind == NumberFormatKind.ELAPSED_HM) {
+                    formatted = formatExcelElapsedHours(serial, false);
+                } else if (fmtKind == NumberFormatKind.ELAPSED_HMS) {
+                    formatted = formatExcelElapsedHours(serial, true);
+                } else {
+                    formatted = formatExcelSerialDate(serial, date1904);
+                }
+                if (formatted != null) {
+                    return formatted;
                 }
             } catch (NumberFormatException ignored) {
                 // 数値変換不可時は生文字列をそのまま返す

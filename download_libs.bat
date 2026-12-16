@@ -18,7 +18,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;" ^
   "$base = 'https://repo1.maven.org/maven2';" ^
   "$libs = @(" ^
-  "  'org/dhatim/fastexcel-reader/0.17.0/fastexcel-reader-0.17.0.jar'," ^
+  "  'org/dhatim/fastexcel-reader/0.16.6/fastexcel-reader-0.16.6.jar'," ^
   "  'org/apache/poi/poi/5.2.5/poi-5.2.5.jar'," ^
   "  'org/apache/lucene/lucene-core/8.11.4/lucene-core-8.11.4.jar'," ^
   "  'org/apache/lucene/lucene-analyzers-common/8.11.4/lucene-analyzers-common-8.11.4.jar'," ^

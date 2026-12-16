@@ -46,7 +46,7 @@ if "!SRC_FILES!"=="" (
     exit /b 1
 )
 
-javac -encoding UTF-8 -source 1.8 -target 1.8 -cp "%LIB_DIR%\*" -d "%OUT_DIR%" !SRC_FILES!
+javac -J-Dfile.encoding=UTF-8 -encoding UTF-8 -source 1.8 -target 1.8 -cp "%LIB_DIR%\*" -d "%OUT_DIR%" !SRC_FILES!
 if errorlevel 1 (
     echo.
     echo [エラー] コンパイルに失敗しました。依存JARの不足またはJDKバージョンを確認してください。

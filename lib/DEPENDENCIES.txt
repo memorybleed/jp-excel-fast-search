@@ -9,9 +9,9 @@
 1. 主要ライブラリ（4件）
 --------------------------------------------------------------------------------
 
-[1] org.dhatim:fastexcel-reader:0.17.0
-    役割: .xlsx / .xlsm セルデータのStAXストリーミング高速読み込み
-    URL : https://repo1.maven.org/maven2/org/dhatim/fastexcel-reader/0.17.0/fastexcel-reader-0.17.0.jar
+[1] org.dhatim:fastexcel-reader:0.16.6
+    役割: .xlsx / .xlsm セルデータのStAXストリーミング高速読み込み（JDK 8 最終対応版 / class v52）
+    URL : https://repo1.maven.org/maven2/org/dhatim/fastexcel-reader/0.16.6/fastexcel-reader-0.16.6.jar
 
 [2] org.apache.poi:poi:5.2.5
     役割: 旧形式バイナリ .xls の HSSFEventFactory イベント駆動読み込み（TextObjectRecord対応）
@@ -29,7 +29,7 @@
 2. 実行時推移的依存ライブラリ（FastExcel / POI 5.2.5 の動作に必要）
 --------------------------------------------------------------------------------
 
---- FastExcel Reader 0.17.0 用 ---
+--- FastExcel Reader 0.16.6 用 ---
 [5] com.fasterxml:aalto-xml:1.3.2
     URL : https://repo1.maven.org/maven2/com/fasterxml/aalto-xml/1.3.2/aalto-xml-1.3.2.jar
 

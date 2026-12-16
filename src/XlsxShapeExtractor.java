@@ -1,17 +1,25 @@
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.math.BigDecimal;
+import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Date;
 import java.util.Deque;
 import java.util.Enumeration;
+import java.util.GregorianCalendar;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -21,42 +29,80 @@ import javax.xml.stream.XMLStreamException;
 import javax.xml.stream.XMLStreamReader;
 
 /**
- * .xlsx / .xlsm ファイル内の吹き出し・オートシェイプ・グループ化図形・
- * セルコメントをJDK標準のZipFileおよびStAX（XMLStreamReader）のみで
- * ストリーミング抽出するクラス。
+ * .xlsx / .xlsm ファイルのセル本文（列座標マップ・日付フォーマット変換付き）・
+ * 吹き出し・オートシェイプ・グループ化図形・グラフタイトル・SmartArt・セルコメントを、
+ * 外部ライブラリを使わず JDK 標準の ZipFile および StAX（XMLStreamReader）のみで
+ * 単一オープン・ストリーミング抽出するクラス。
  * <p>
- * workbook.xml → workbook.xml.rels → sheetN.xml.rels の関連を辿り、
- * 各drawing XMLおよびcomments XMLを実際の日本語シート名へ正確にマッピングする。
+ * XML破損や途中切断が発生した場合は例外を隠蔽せず上位へ通知し、
+ * 不完全なデータでインデックス成功扱いにならないよう保証する。
  * </p>
  */
 public class XlsxShapeExtractor {
 
-    /** 図形・吹き出し種別コード */
+    /** セル種別コード */
+    public static final String TYPE_CELL = "CELL";
+
+    /** 図形・吹き出し・グラフ・SmartArt種別コード */
     public static final String TYPE_SHAPE = "SHAPE";
 
     /** コメント種別コード */
     public static final String TYPE_COMMENT = "COMMENT";
 
-    /** 抽出位置表示ラベル（図形・吹き出し） */
-    public static final String LOCATION_SHAPE = "[吹き出し/図形]";
+    /** ファイル名種別コード */
+    public static final String TYPE_FILE = "FILE";
 
-    /** 抽出位置表示ラベル（シート名不明時の代替値） */
+    /** 抽出位置表示ラベル */
+    public static final String LOCATION_SHAPE = "[吹き出し/図形]";
+    public static final String LOCATION_CHART = "[グラフ]";
+    public static final String LOCATION_SMARTART = "[SmartArt]";
+    public static final String LOCATION_FILE_NAME = "[ファイル名]";
+
+    /** シート名不明時の代替ラベル */
     private static final String UNKNOWN_SHEET_NAME = "[不明シート]";
 
+    /** セル間境界を示す制御セパレータ（圧縮検索時の隣セル誤結合防止用） */
+    public static final char CELL_BOUNDARY_SEP = '\u001F';
+
+    /** 1行/1オブジェクトあたりの最大格納文字数 */
+    public static final int MAX_CONTENT_LENGTH = 65536;
+
+    /** 日付ゆらぎ展開用の正規表現（YYYY/M/D, YYYY-M-D, YYYY年M月D日） */
+    private static final Pattern DATE_TEXT_PATTERN = Pattern.compile(
+            "(?<!\\d)((?:19|20)\\d{2})[/\\-年](0?[1-9]|1[0-2])[/\\-月](0?[1-9]|[12]\\d|3[01])日?(?!\\d)");
+
     /**
-     * 抽出された図形テキストまたはセルコメントを表す不変データクラス。
+     * 抽出された1件（セル行・図形・グラフ・SmartArt・セルコメント）を表す不変データクラス。
      */
     public static final class ExtractedItem {
         private final String sheetName;
         private final String location;
         private final String itemType;
         private final String content;
+        private final String compactContent;
+        private final int rowNumber;
+        private final String colMap;
 
         public ExtractedItem(String sheetName, String location, String itemType, String content) {
+            this(sheetName, location, itemType, content,
+                    buildCompactTextWithDateVariants(content), 0, "");
+        }
+
+        public ExtractedItem(
+                String sheetName,
+                String location,
+                String itemType,
+                String content,
+                String compactContent,
+                int rowNumber,
+                String colMap) {
             this.sheetName = sheetName;
             this.location = location;
             this.itemType = itemType;
             this.content = content;
+            this.compactContent = compactContent == null ? "" : compactContent;
+            this.rowNumber = rowNumber;
+            this.colMap = colMap == null ? "" : colMap;
         }
 
         public String getSheetName() {
@@ -74,44 +120,124 @@ public class XlsxShapeExtractor {
         public String getContent() {
             return content;
         }
+
+        public String getCompactContent() {
+            return compactContent;
+        }
+
+        public int getRowNumber() {
+            return rowNumber;
+        }
+
+        public String getColMap() {
+            return colMap;
+        }
     }
 
     /**
-     * 指定した .xlsx / .xlsm ファイルからすべての図形テキスト・吹き出し・コメントを抽出し、
-     * リストとして返却する。
+     * 行内の1セル（列記号＋整形済みテキスト）を保持する構造。
+     */
+    public static final class CellEntry {
+        public final String colLetters;
+        public final String text;
+
+        public CellEntry(String colLetters, String text) {
+            this.colLetters = colLetters;
+            this.text = text;
+        }
+    }
+
+    /**
+     * 行文字列・セル内空白圧縮文字列・列位置マップの組み立て結果。
+     */
+    public static final class RowBuildResult {
+        public final String content;
+        public final String compactContent;
+        public final String colMap;
+        public final String defaultLocation;
+
+        public RowBuildResult(String content, String compactContent, String colMap, String defaultLocation) {
+            this.content = content;
+            this.compactContent = compactContent;
+            this.colMap = colMap;
+            this.defaultLocation = defaultLocation;
+        }
+    }
+
+    /**
+     * workbook.xml の解析結果（シート順マップおよび1904日付系フラグ）。
+     */
+    private static final class WorkbookMeta {
+        final LinkedHashMap<String, String> rIdToSheetName = new LinkedHashMap<String, String>();
+        boolean date1904 = false;
+    }
+
+    /**
+     * 指定した .xlsx / .xlsm ファイルからセル・図形・グラフ・SmartArt・コメントを
+     * 単一のZipFileオープンで一括ストリーミング抽出する。
      *
      * @param xlsxFile 対象のExcelファイル
-     * @return 抽出アイテム一覧
-     * @throws IOException ファイル読み込みエラー
+     * @param consumer 抽出結果の受け取り先
+     * @throws IOException コアXML読込・解析エラー
+     */
+    public static void extractWorkbook(File xlsxFile, Consumer<ExtractedItem> consumer) throws IOException {
+        extractWorkbook(xlsxFile, consumer, null);
+    }
+
+    /**
+     * 指定した .xlsx / .xlsm ファイルから単一オープンで一括ストリーミング抽出する。
+     * コアXML（workbook / styles / sharedStrings / worksheets）の破損は IOException を送出し、
+     * 附属XML（図形・グラフ・SmartArt・コメント・関連rels）の破損は auxErrorConsumer へ通知して
+     * セル本文の抽出結果を保持したまま継続する。
+     *
+     * @param xlsxFile         対象のExcelファイル
+     * @param consumer         抽出結果の受け取り先
+     * @param auxErrorConsumer 附属XML破損時のエラー通知先（null時は例外を送出）
+     * @throws IOException コアXML読込・解析エラー
+     */
+    public static void extractWorkbook(
+            File xlsxFile,
+            Consumer<ExtractedItem> consumer,
+            Consumer<String> auxErrorConsumer) throws IOException {
+        extractInternal(xlsxFile, true, consumer, auxErrorConsumer);
+    }
+
+    /**
+     * 図形・コメントのみをリストで抽出する（後方互換API）。
      */
     public static List<ExtractedItem> extract(File xlsxFile) throws IOException {
         final List<ExtractedItem> results = new ArrayList<ExtractedItem>();
-        extract(xlsxFile, new Consumer<ExtractedItem>() {
+        extractInternal(xlsxFile, false, new Consumer<ExtractedItem>() {
             @Override
             public void accept(ExtractedItem item) {
                 results.add(item);
             }
-        });
+        }, null);
         return results;
     }
 
     /**
-     * 指定した .xlsx / .xlsm ファイルから図形テキスト・吹き出し・コメントをストリーミング抽出し、
-     * コールバックへ逐次引き渡す。
-     *
-     * @param xlsxFile 対象のExcelファイル
-     * @param consumer 抽出アイテムの受け取り先
-     * @throws IOException ファイル読み込みエラー
+     * 図形・コメントのみをストリーミング抽出する。
      */
     public static void extract(File xlsxFile, Consumer<ExtractedItem> consumer) throws IOException {
+        extractInternal(xlsxFile, false, consumer, null);
+    }
+
+    private static void extractInternal(
+            File xlsxFile,
+            boolean includeCells,
+            Consumer<ExtractedItem> consumer,
+            Consumer<String> auxErrorConsumer) throws IOException {
         XMLInputFactory xmlFactory = createSecureXmlInputFactory();
 
         try (ZipFile zipFile = new ZipFile(xlsxFile)) {
-            // 1. ZIPエントリの小文字名→実エントリマップを構築（大文字小文字差異に対応）
+            // 1. ZIPエントリの小文字名→実エントリマップを構築
             Map<String, ZipEntry> entryMap = new HashMap<String, ZipEntry>();
             List<String> allDrawingPaths = new ArrayList<String>();
             List<String> allCommentPaths = new ArrayList<String>();
             List<String> allThreadedCommentPaths = new ArrayList<String>();
+            List<String> allChartPaths = new ArrayList<String>();
+            List<String> allDiagramPaths = new ArrayList<String>();
 
             Enumeration<? extends ZipEntry> entries = zipFile.entries();
             while (entries.hasMoreElements()) {
@@ -129,30 +255,90 @@ public class XlsxShapeExtractor {
                     allCommentPaths.add(lower);
                 } else if (lower.startsWith("xl/threadedcomments/threadedcomment") && lower.endsWith(".xml")) {
                     allThreadedCommentPaths.add(lower);
+                } else if (lower.startsWith("xl/charts/chart") && lower.endsWith(".xml")) {
+                    allChartPaths.add(lower);
+                } else if (lower.startsWith("xl/diagrams/data") && lower.endsWith(".xml")) {
+                    allDiagramPaths.add(lower);
                 }
             }
 
-            // 対象XMLが1件も存在しない場合は早期終了
-            if (allDrawingPaths.isEmpty() && allCommentPaths.isEmpty() && allThreadedCommentPaths.isEmpty()) {
+            // 2. workbook.xml からシート一覧および1904日付系フラグを取得
+            WorkbookMeta wbMeta = parseWorkbookMeta(zipFile, entryMap, xmlFactory);
+
+            // 3. xl/_rels/workbook.xml.rels からシートXMLパスを解決
+            Map<String, String> rIdToSheetPath = parseWorkbookRelsToPathMap(zipFile, entryMap, xmlFactory);
+            LinkedHashMap<String, String> orderedSheetPathToName = new LinkedHashMap<String, String>();
+            for (Map.Entry<String, String> wbEntry : wbMeta.rIdToSheetName.entrySet()) {
+                String sheetPath = rIdToSheetPath.get(wbEntry.getKey());
+                if (sheetPath != null) {
+                    orderedSheetPathToName.put(sheetPath, wbEntry.getValue());
+                }
+            }
+
+            // 4. セルデータのストリーミング抽出（styles.xml の日付書式対応含む）
+            if (includeCells && !orderedSheetPathToName.isEmpty()) {
+                List<String> sharedStrings = parseSharedStrings(zipFile, entryMap, xmlFactory);
+                List<Boolean> xfIsDateList = parseStylesDateFlags(zipFile, entryMap, xmlFactory);
+                for (Map.Entry<String, String> sheetEntry : orderedSheetPathToName.entrySet()) {
+                    ZipEntry sheetZipEntry = entryMap.get(sheetEntry.getKey());
+                    if (sheetZipEntry == null) {
+                        continue;
+                    }
+                    extractWorksheetXml(
+                            zipFile,
+                            sheetZipEntry,
+                            sheetEntry.getValue(),
+                            sharedStrings,
+                            xfIsDateList,
+                            wbMeta.date1904,
+                            xmlFactory,
+                            consumer);
+                }
+            }
+
+            if (allDrawingPaths.isEmpty()
+                    && allCommentPaths.isEmpty()
+                    && allThreadedCommentPaths.isEmpty()
+                    && allChartPaths.isEmpty()
+                    && allDiagramPaths.isEmpty()) {
                 return;
             }
 
-            // 2. workbook.xml から rId → シート名 を取得
-            Map<String, String> rIdToSheetName = parseWorkbookSheetMap(zipFile, entryMap, xmlFactory);
-
-            // 3. xl/_rels/workbook.xml.rels から sheetXMLパス → シート名 を解決
-            Map<String, String> sheetPathToName = parseWorkbookRels(zipFile, entryMap, rIdToSheetName, xmlFactory);
-
-            // 4. 各シートの _rels から drawingXML / commentsXML → シート名 の対応表を作成
+            // 5. 各シートの _rels から drawing / comments / chart / diagram とシート名を対応付け
             Map<String, String> targetPathToSheetName = new HashMap<String, String>();
-            for (Map.Entry<String, String> sheetEntry : sheetPathToName.entrySet()) {
-                String sheetPath = sheetEntry.getKey();
-                String sheetName = sheetEntry.getValue();
-                parseSheetRels(zipFile, entryMap, sheetPath, sheetName, targetPathToSheetName, xmlFactory);
+            for (Map.Entry<String, String> sheetEntry : orderedSheetPathToName.entrySet()) {
+                try {
+                    parseRelsForSheet(
+                            zipFile,
+                            entryMap,
+                            sheetEntry.getKey(),
+                            sheetEntry.getValue(),
+                            targetPathToSheetName,
+                            xmlFactory);
+                } catch (IOException auxEx) {
+                    handleAuxiliaryError(auxErrorConsumer, auxEx);
+                }
+            }
+            for (String drawingPath : allDrawingPaths) {
+                String sheetName = targetPathToSheetName.get(drawingPath);
+                if (sheetName != null && !sheetName.isEmpty()) {
+                    try {
+                        parseRelsForSheet(
+                                zipFile,
+                                entryMap,
+                                drawingPath,
+                                sheetName,
+                                targetPathToSheetName,
+                                xmlFactory);
+                    } catch (IOException auxEx) {
+                        handleAuxiliaryError(auxErrorConsumer, auxEx);
+                    }
+                }
             }
 
-            // 5. すべての drawing*.xml から図形・吹き出し・グループ化図形内テキストを抽出
             Set<String> processedPaths = new HashSet<String>();
+
+            // 6. drawing*.xml（吹き出し・オートシェイプ・グループ化図形）
             for (String drawingPath : allDrawingPaths) {
                 if (!processedPaths.add(drawingPath)) {
                     continue;
@@ -161,14 +347,15 @@ public class XlsxShapeExtractor {
                 if (entry == null) {
                     continue;
                 }
-                String sheetName = targetPathToSheetName.get(drawingPath);
-                if (sheetName == null || sheetName.isEmpty()) {
-                    sheetName = UNKNOWN_SHEET_NAME;
+                String sheetName = resolveSheetNameOrUnknown(targetPathToSheetName, drawingPath);
+                try {
+                    extractDrawingXml(zipFile, entry, sheetName, xmlFactory, consumer);
+                } catch (IOException auxEx) {
+                    handleAuxiliaryError(auxErrorConsumer, auxEx);
                 }
-                extractDrawingXml(zipFile, entry, sheetName, xmlFactory, consumer);
             }
 
-            // 6. すべての comments*.xml からセルコメントを抽出
+            // 7. comments*.xml（従来セルコメント）
             for (String commentPath : allCommentPaths) {
                 if (!processedPaths.add(commentPath)) {
                     continue;
@@ -177,14 +364,15 @@ public class XlsxShapeExtractor {
                 if (entry == null) {
                     continue;
                 }
-                String sheetName = targetPathToSheetName.get(commentPath);
-                if (sheetName == null || sheetName.isEmpty()) {
-                    sheetName = UNKNOWN_SHEET_NAME;
+                String sheetName = resolveSheetNameOrUnknown(targetPathToSheetName, commentPath);
+                try {
+                    extractCommentsXml(zipFile, entry, sheetName, xmlFactory, consumer);
+                } catch (IOException auxEx) {
+                    handleAuxiliaryError(auxErrorConsumer, auxEx);
                 }
-                extractCommentsXml(zipFile, entry, sheetName, xmlFactory, consumer);
             }
 
-            // 7. スレッド形式コメント（Excel 365以降）が存在する場合も抽出
+            // 8. threadedComment*.xml（スレッドコメント）
             for (String threadedPath : allThreadedCommentPaths) {
                 if (!processedPaths.add(threadedPath)) {
                     continue;
@@ -193,44 +381,673 @@ public class XlsxShapeExtractor {
                 if (entry == null) {
                     continue;
                 }
-                String sheetName = targetPathToSheetName.get(threadedPath);
-                if (sheetName == null || sheetName.isEmpty()) {
-                    sheetName = UNKNOWN_SHEET_NAME;
+                String sheetName = resolveSheetNameOrUnknown(targetPathToSheetName, threadedPath);
+                try {
+                    extractThreadedCommentsXml(zipFile, entry, sheetName, xmlFactory, consumer);
+                } catch (IOException auxEx) {
+                    handleAuxiliaryError(auxErrorConsumer, auxEx);
                 }
-                extractThreadedCommentsXml(zipFile, entry, sheetName, xmlFactory, consumer);
+            }
+
+            // 9. charts/chart*.xml（グラフタイトル・テキスト）
+            for (String chartPath : allChartPaths) {
+                if (!processedPaths.add(chartPath)) {
+                    continue;
+                }
+                ZipEntry entry = entryMap.get(chartPath);
+                if (entry == null) {
+                    continue;
+                }
+                String sheetName = resolveSheetNameOrUnknown(targetPathToSheetName, chartPath);
+                try {
+                    extractChartXml(zipFile, entry, sheetName, xmlFactory, consumer);
+                } catch (IOException auxEx) {
+                    handleAuxiliaryError(auxErrorConsumer, auxEx);
+                }
+            }
+
+            // 10. diagrams/data*.xml（SmartArt内テキスト）
+            for (String diagramPath : allDiagramPaths) {
+                if (!processedPaths.add(diagramPath)) {
+                    continue;
+                }
+                ZipEntry entry = entryMap.get(diagramPath);
+                if (entry == null) {
+                    continue;
+                }
+                String sheetName = resolveSheetNameOrUnknown(targetPathToSheetName, diagramPath);
+                try {
+                    extractDiagramXml(zipFile, entry, sheetName, xmlFactory, consumer);
+                } catch (IOException auxEx) {
+                    handleAuxiliaryError(auxErrorConsumer, auxEx);
+                }
             }
         }
     }
 
+    private static void handleAuxiliaryError(Consumer<String> auxErrorConsumer, IOException auxEx)
+            throws IOException {
+        if (auxErrorConsumer != null) {
+            auxErrorConsumer.accept(auxEx.getMessage());
+        } else {
+            throw auxEx;
+        }
+    }
+
+    private static String resolveSheetNameOrUnknown(Map<String, String> map, String path) {
+        String name = map.get(path);
+        return (name == null || name.isEmpty()) ? UNKNOWN_SHEET_NAME : name;
+    }
+
     /**
-     * XXE対策を施したStAXのXMLInputFactoryを生成する。
+     * xl/styles.xml を解析し、セル書式インデックス（s属性）が日付書式かどうかのリストを構築する。
      */
+    private static List<Boolean> parseStylesDateFlags(
+            ZipFile zipFile,
+            Map<String, ZipEntry> entryMap,
+            XMLInputFactory xmlFactory) throws IOException {
+        List<Boolean> xfIsDateList = new ArrayList<Boolean>();
+        ZipEntry entry = entryMap.get("xl/styles.xml");
+        if (entry == null) {
+            return xfIsDateList;
+        }
+
+        Map<Integer, String> customNumFmts = new HashMap<Integer, String>();
+        XMLStreamReader reader = null;
+        try (InputStream is = zipFile.getInputStream(entry)) {
+            reader = xmlFactory.createXMLStreamReader(is);
+            boolean inCellXfs = false;
+
+            while (reader.hasNext()) {
+                int event = reader.next();
+                if (event == XMLStreamConstants.START_ELEMENT) {
+                    String localName = reader.getLocalName();
+                    if ("numFmt".equals(localName)) {
+                        String idStr = reader.getAttributeValue(null, "numFmtId");
+                        String code = reader.getAttributeValue(null, "formatCode");
+                        int id = parseNonNegativeInt(idStr, -1);
+                        if (id >= 0 && code != null) {
+                            customNumFmts.put(Integer.valueOf(id), code);
+                        }
+                    } else if ("cellXfs".equals(localName)) {
+                        inCellXfs = true;
+                    } else if (inCellXfs && "xf".equals(localName)) {
+                        String numFmtIdStr = reader.getAttributeValue(null, "numFmtId");
+                        int numFmtId = parseNonNegativeInt(numFmtIdStr, 0);
+                        String customCode = customNumFmts.get(Integer.valueOf(numFmtId));
+                        xfIsDateList.add(Boolean.valueOf(isExcelDateFormat(numFmtId, customCode)));
+                    }
+                } else if (event == XMLStreamConstants.END_ELEMENT) {
+                    if ("cellXfs".equals(reader.getLocalName())) {
+                        inCellXfs = false;
+                    }
+                }
+            }
+        } catch (XMLStreamException e) {
+            throw new IOException("XML解析エラー (xl/styles.xml): " + e.getMessage(), e);
+        } finally {
+            closeQuietly(reader);
+        }
+        return xfIsDateList;
+    }
+
+    /**
+     * ExcelのnumFmtIdまたはカスタム書式文字列が日付・時刻書式かどうかを判定する。
+     * <p>
+     * "General" に含まれる "g" を和暦記号と誤判定しないよう、トークン検査前に
+     * "general"・引用符リテラル・エスケープ文字・角括弧タグを除外する。
+     * </p>
+     */
+    public static boolean isExcelDateFormat(int numFmtId, String formatCode) {
+        if (numFmtId == 0 || numFmtId == 49) {
+            // 0 = General（標準）, 49 = @（文字列）
+            return false;
+        }
+        // 標準内蔵日付・時刻書式ID（27..36, 50..58 は日本語和暦・CJK日付書式）
+        if ((numFmtId >= 14 && numFmtId <= 22)
+                || (numFmtId >= 27 && numFmtId <= 36)
+                || (numFmtId >= 45 && numFmtId <= 47)
+                || (numFmtId >= 50 && numFmtId <= 58)) {
+            return true;
+        }
+        if (formatCode == null || formatCode.isEmpty()) {
+            return false;
+        }
+        String lower = formatCode.toLowerCase(Locale.ROOT);
+        int semi = lower.indexOf(';');
+        if (semi >= 0) {
+            lower = lower.substring(0, semi);
+        }
+        StringBuilder cleaned = new StringBuilder(lower.length());
+        boolean inQuotes = false;
+        boolean inBrackets = false;
+        for (int i = 0; i < lower.length(); i++) {
+            char c = lower.charAt(i);
+            if (c == '\\') {
+                i++;
+                continue;
+            }
+            if (c == '"') {
+                inQuotes = !inQuotes;
+                continue;
+            }
+            if (inQuotes) {
+                continue;
+            }
+            if (c == '[') {
+                inBrackets = true;
+                continue;
+            }
+            if (c == ']') {
+                inBrackets = false;
+                continue;
+            }
+            if (inBrackets) {
+                continue;
+            }
+            if (c == '@' || c == '#' || c == '0' || c == '?' || c == '%') {
+                continue;
+            }
+            cleaned.append(c);
+        }
+        // "General"（標準書式や General"件"）の "g" を和暦記号と誤認しないよう先に除去
+        String tokens = cleaned.toString().replace("general", "");
+        boolean hasDateToken = tokens.indexOf('y') >= 0
+                || tokens.indexOf('d') >= 0
+                || tokens.indexOf('g') >= 0
+                || tokens.indexOf('年') >= 0
+                || tokens.indexOf('月') >= 0
+                || tokens.indexOf('日') >= 0;
+        if (hasDateToken) {
+            return true;
+        }
+        // 時刻書式（h:mm 等）
+        return tokens.indexOf('h') >= 0 && tokens.indexOf('m') >= 0;
+    }
+
+    /**
+     * 1未満の時刻シリアル値（例: 0.375 → "09:00"）を統一書式 "HH:mm" へ変換する。
+     */
+    public static String formatExcelTimeOnly(double serial) {
+        if (Double.isNaN(serial) || Double.isInfinite(serial) || serial < 0.0 || serial >= 1.0) {
+            return null;
+        }
+        int totalMinutes = (int) Math.round(serial * 1440.0);
+        int hours = (totalMinutes / 60) % 24;
+        int mins = totalMinutes % 60;
+        return String.format(Locale.ROOT, "%02d:%02d", Integer.valueOf(hours), Integer.valueOf(mins));
+    }
+
+    /**
+     * Excelの日付／時刻シリアル値を統一書式へ変換する。
+     * <ul>
+     *   <li>0.0 ≦ serial ＜ 1.0: 時刻のみとして "HH:mm"</li>
+     *   <li>1.0 ≦ serial: 日付として "yyyy/MM/dd"（時刻成分ありの場合は "yyyy/MM/dd HH:mm:ss"）</li>
+     * </ul>
+     */
+    public static String formatExcelSerialDate(double serial, boolean use1904) {
+        if (Double.isNaN(serial) || Double.isInfinite(serial) || serial < 0.0 || serial >= 2958466.0) {
+            return null;
+        }
+        if (serial < 1.0) {
+            return formatExcelTimeOnly(serial);
+        }
+        int wholeDays = (int) Math.floor(serial);
+        double fractionalDay = serial - wholeDays;
+        int totalSeconds = (int) Math.round(fractionalDay * 86400.0);
+        if (totalSeconds >= 86400) {
+            wholeDays++;
+            totalSeconds = 0;
+        }
+
+        Calendar cal = new GregorianCalendar();
+        cal.clear();
+        if (use1904) {
+            cal.set(1904, Calendar.JANUARY, 1, 0, 0, 0);
+            cal.add(Calendar.DATE, wholeDays);
+        } else {
+            int dayAdjust = wholeDays < 61 ? 0 : -1;
+            cal.set(1899, Calendar.DECEMBER, 31, 0, 0, 0);
+            cal.add(Calendar.DATE, wholeDays + dayAdjust);
+        }
+        if (totalSeconds > 0) {
+            int hours = totalSeconds / 3600;
+            int mins = (totalSeconds % 3600) / 60;
+            int secs = totalSeconds % 60;
+            cal.set(Calendar.HOUR_OF_DAY, hours);
+            cal.set(Calendar.MINUTE, mins);
+            cal.set(Calendar.SECOND, secs);
+            return new SimpleDateFormat("yyyy/MM/dd HH:mm:ss", Locale.ROOT).format(cal.getTime());
+        }
+        return new SimpleDateFormat("yyyy/MM/dd", Locale.ROOT).format(cal.getTime());
+    }
+
+    /**
+     * java.util.Date を .xlsx と同一書式へ変換する（rawSerial &lt; 1.0 の場合は "HH:mm"）。
+     */
+    public static String formatJavaDate(Date date, double rawSerial) {
+        if (rawSerial >= 0.0 && rawSerial < 1.0) {
+            String timeStr = formatExcelTimeOnly(rawSerial);
+            return timeStr != null ? timeStr : "";
+        }
+        if (date == null) {
+            return "";
+        }
+        double frac = rawSerial - Math.floor(rawSerial);
+        int totalSeconds = (int) Math.round(frac * 86400.0);
+        if (totalSeconds > 0 && totalSeconds < 86400) {
+            return new SimpleDateFormat("yyyy/MM/dd HH:mm:ss", Locale.ROOT).format(date);
+        }
+        return new SimpleDateFormat("yyyy/MM/dd", Locale.ROOT).format(date);
+    }
+
+    /**
+     * セル・図形内テキストに対して空白圧縮と日付表記ゆらぎ（2025/04/01 ⇔ 2025/4/1 ⇔ 2025年4月1日）
+     * を付与した圧縮検索文字列を構築する。
+     */
+    public static String buildCompactTextWithDateVariants(String rawText) {
+        String compact = JapaneseExcelAnalyzer.stripIntraCellWhitespace(rawText);
+        if (compact.isEmpty()) {
+            return "";
+        }
+        Matcher m = DATE_TEXT_PATTERN.matcher(compact);
+        StringBuilder sb = null;
+        while (m.find()) {
+            String year = m.group(1);
+            int month = Integer.parseInt(m.group(2));
+            int day = Integer.parseInt(m.group(3));
+            String padSlash = String.format(Locale.ROOT, "%s/%02d/%02d", year, Integer.valueOf(month), Integer.valueOf(day));
+            String unpadSlash = year + "/" + month + "/" + day;
+            String kanjiUnpad = year + "年" + month + "月" + day + "日";
+            String kanjiPad = String.format(Locale.ROOT, "%s年%02d月%02d日", year, Integer.valueOf(month), Integer.valueOf(day));
+            String isoHyphen = String.format(Locale.ROOT, "%s-%02d-%02d", year, Integer.valueOf(month), Integer.valueOf(day));
+
+            if (sb == null) {
+                sb = new StringBuilder(compact);
+            }
+            appendVariantIfMissing(sb, compact, padSlash);
+            appendVariantIfMissing(sb, compact, unpadSlash);
+            appendVariantIfMissing(sb, compact, kanjiUnpad);
+            appendVariantIfMissing(sb, compact, kanjiPad);
+            appendVariantIfMissing(sb, compact, isoHyphen);
+        }
+        return sb != null ? sb.toString() : compact;
+    }
+
+    private static void appendVariantIfMissing(StringBuilder sb, String base, String variant) {
+        if (base.indexOf(variant) < 0 && sb.indexOf(variant) < 0) {
+            sb.append(CELL_BOUNDARY_SEP).append(variant);
+        }
+    }
+
+    /**
+     * xl/sharedStrings.xml をストリーミング解析し、共有文字列テーブルを構築する。
+     * 日本語Excel特有のふりがな要素（&lt;rPh&gt;）は本文重複を防ぐため除外する。
+     */
+    private static List<String> parseSharedStrings(
+            ZipFile zipFile,
+            Map<String, ZipEntry> entryMap,
+            XMLInputFactory xmlFactory) throws IOException {
+        List<String> sharedStrings = new ArrayList<String>();
+        ZipEntry entry = entryMap.get("xl/sharedstrings.xml");
+        if (entry == null) {
+            return sharedStrings;
+        }
+
+        XMLStreamReader reader = null;
+        try (InputStream is = zipFile.getInputStream(entry)) {
+            reader = xmlFactory.createXMLStreamReader(is);
+            boolean inSi = false;
+            boolean inRPh = false;
+            boolean inT = false;
+            StringBuilder siBuffer = new StringBuilder();
+
+            while (reader.hasNext()) {
+                int event = reader.next();
+                if (event == XMLStreamConstants.START_ELEMENT) {
+                    String localName = reader.getLocalName();
+                    if ("si".equals(localName)) {
+                        inSi = true;
+                        inRPh = false;
+                        inT = false;
+                        siBuffer.setLength(0);
+                    } else if (inSi && "rPh".equals(localName)) {
+                        inRPh = true;
+                    } else if (inSi && !inRPh && "t".equals(localName)) {
+                        inT = true;
+                    }
+                } else if (event == XMLStreamConstants.CHARACTERS || event == XMLStreamConstants.CDATA) {
+                    if (inSi && !inRPh && inT) {
+                        siBuffer.append(reader.getText());
+                    }
+                } else if (event == XMLStreamConstants.END_ELEMENT) {
+                    String localName = reader.getLocalName();
+                    if ("t".equals(localName)) {
+                        inT = false;
+                    } else if ("rPh".equals(localName)) {
+                        inRPh = false;
+                    } else if ("si".equals(localName)) {
+                        if (inSi) {
+                            sharedStrings.add(siBuffer.toString());
+                            siBuffer.setLength(0);
+                            inSi = false;
+                        }
+                    }
+                }
+            }
+        } catch (XMLStreamException e) {
+            throw new IOException("XML解析エラー (xl/sharedStrings.xml): " + e.getMessage(), e);
+        } finally {
+            closeQuietly(reader);
+        }
+        return sharedStrings;
+    }
+
+    /**
+     * ワークシートXML（xl/worksheets/sheet*.xml）をStAXでストリーミング解析し、
+     * 行単位のテキスト・セル内圧縮テキスト・列位置マップを抽出する。
+     */
+    private static void extractWorksheetXml(
+            ZipFile zipFile,
+            ZipEntry entry,
+            String sheetName,
+            List<String> sharedStrings,
+            List<Boolean> xfIsDateList,
+            boolean date1904,
+            XMLInputFactory xmlFactory,
+            Consumer<ExtractedItem> consumer) throws IOException {
+        XMLStreamReader reader = null;
+        try (InputStream is = zipFile.getInputStream(entry)) {
+            reader = xmlFactory.createXMLStreamReader(is);
+
+            boolean inRow = false;
+            int currentRowNum = 0;
+            int lastColIdx = -1;
+            List<CellEntry> rowCells = new ArrayList<CellEntry>();
+
+            boolean inCell = false;
+            String cellColLetters = null;
+            String cellType = null;
+            int cellStyleIdx = -1;
+            boolean inValue = false;
+            boolean inInlineStr = false;
+            boolean inRPh = false;
+            boolean inInlineText = false;
+            StringBuilder cellBuffer = new StringBuilder();
+
+            while (reader.hasNext()) {
+                int event = reader.next();
+                if (event == XMLStreamConstants.START_ELEMENT) {
+                    String localName = reader.getLocalName();
+                    if ("row".equals(localName)) {
+                        inRow = true;
+                        rowCells.clear();
+                        lastColIdx = -1;
+                        String rAttr = reader.getAttributeValue(null, "r");
+                        if (rAttr != null && !rAttr.isEmpty()) {
+                            currentRowNum = parsePositiveInt(rAttr, currentRowNum + 1);
+                        } else {
+                            currentRowNum++;
+                        }
+                    } else if (inRow && "c".equals(localName)) {
+                        inCell = true;
+                        cellType = reader.getAttributeValue(null, "t");
+                        cellStyleIdx = parseNonNegativeInt(reader.getAttributeValue(null, "s"), -1);
+                        String refAttr = reader.getAttributeValue(null, "r");
+                        String parsedCol = extractColumnLettersFromRef(refAttr);
+                        if (parsedCol != null) {
+                            cellColLetters = parsedCol;
+                            lastColIdx = lettersToColIndex(parsedCol);
+                        } else {
+                            lastColIdx++;
+                            cellColLetters = colIndexToLetters(lastColIdx);
+                        }
+                        inValue = false;
+                        inInlineStr = false;
+                        inRPh = false;
+                        inInlineText = false;
+                        cellBuffer.setLength(0);
+                    } else if (inCell) {
+                        if ("v".equals(localName)) {
+                            inValue = true;
+                        } else if ("is".equals(localName)) {
+                            inInlineStr = true;
+                        } else if (inInlineStr && "rPh".equals(localName)) {
+                            inRPh = true;
+                        } else if (inInlineStr && !inRPh && "t".equals(localName)) {
+                            inInlineText = true;
+                        }
+                    }
+                } else if (event == XMLStreamConstants.CHARACTERS || event == XMLStreamConstants.CDATA) {
+                    if (inCell && (inValue || (inInlineStr && !inRPh && inInlineText))) {
+                        cellBuffer.append(reader.getText());
+                    }
+                } else if (event == XMLStreamConstants.END_ELEMENT) {
+                    String localName = reader.getLocalName();
+                    if ("v".equals(localName)) {
+                        inValue = false;
+                    } else if ("t".equals(localName)) {
+                        inInlineText = false;
+                    } else if ("rPh".equals(localName)) {
+                        inRPh = false;
+                    } else if ("is".equals(localName)) {
+                        inInlineStr = false;
+                    } else if ("c".equals(localName)) {
+                        if (inCell) {
+                            boolean isDateStyle = cellStyleIdx >= 0
+                                    && cellStyleIdx < xfIsDateList.size()
+                                    && Boolean.TRUE.equals(xfIsDateList.get(cellStyleIdx));
+                            String cellText = resolveCellValue(
+                                    cellType, cellBuffer.toString(), sharedStrings, isDateStyle, date1904);
+                            String cleaned = cleanControlWhitespace(cellText);
+                            if (!cleaned.isEmpty()) {
+                                rowCells.add(new CellEntry(cellColLetters, cleaned));
+                            }
+                            cellBuffer.setLength(0);
+                            inCell = false;
+                        }
+                    } else if ("row".equals(localName)) {
+                        if (inRow && !rowCells.isEmpty()) {
+                            RowBuildResult built = buildRowWithColMap(currentRowNum, rowCells);
+                            if (!built.content.isEmpty()) {
+                                consumer.accept(new ExtractedItem(
+                                        sheetName,
+                                        built.defaultLocation,
+                                        TYPE_CELL,
+                                        built.content,
+                                        built.compactContent,
+                                        currentRowNum,
+                                        built.colMap));
+                            }
+                        }
+                        rowCells.clear();
+                        inRow = false;
+                    }
+                }
+            }
+        } catch (XMLStreamException e) {
+            throw new IOException("XML解析エラー (" + entry.getName() + "): " + e.getMessage(), e);
+        } finally {
+            closeQuietly(reader);
+        }
+    }
+
+    /**
+     * セル型・日付書式・生文字列から表示・検索用テキストを解決する。
+     */
+    private static String resolveCellValue(
+            String cellType,
+            String rawValue,
+            List<String> sharedStrings,
+            boolean isDateStyle,
+            boolean date1904) {
+        if (rawValue == null || rawValue.isEmpty()) {
+            return "";
+        }
+        if ("s".equals(cellType)) {
+            int idx = parseNonNegativeInt(rawValue.trim(), -1);
+            if (idx >= 0 && idx < sharedStrings.size()) {
+                return sharedStrings.get(idx);
+            }
+            return "";
+        }
+        if ("b".equals(cellType)) {
+            return "1".equals(rawValue.trim()) ? "TRUE" : "FALSE";
+        }
+        if ("str".equals(cellType) || "inlineStr".equals(cellType) || "e".equals(cellType)) {
+            return rawValue;
+        }
+        String trimmed = rawValue.trim();
+        if (isDateStyle) {
+            try {
+                double serial = Double.parseDouble(trimmed);
+                String formattedDate = formatExcelSerialDate(serial, date1904);
+                if (formattedDate != null) {
+                    return formattedDate;
+                }
+            } catch (NumberFormatException ignored) {
+                // 数値変換不可時は生文字列をそのまま返す
+            }
+        }
+        if (trimmed.indexOf('.') >= 0 || trimmed.indexOf('E') >= 0 || trimmed.indexOf('e') >= 0) {
+            try {
+                return new BigDecimal(trimmed).stripTrailingZeros().toPlainString();
+            } catch (NumberFormatException ignored) {
+                return trimmed;
+            }
+        }
+        return trimmed;
+    }
+
+    /**
+     * 1行分のセル一覧から連結テキスト・セル内空白圧縮テキスト・列オフセットマップを構築する。
+     * 圧縮テキストでは隣セル間を U+001F で区切り、セル内改行・全角スペースのみを吸収する。
+     */
+    public static RowBuildResult buildRowWithColMap(int rowNum, List<CellEntry> cells) {
+        StringBuilder textBuf = new StringBuilder();
+        StringBuilder compactBuf = new StringBuilder();
+        StringBuilder mapBuf = new StringBuilder();
+        String singleCol = null;
+        int cellCount = 0;
+
+        for (CellEntry cell : cells) {
+            if (cell == null || cell.text == null || cell.text.isEmpty()) {
+                continue;
+            }
+            int sepLen = textBuf.length() > 0 ? 1 : 0;
+            if (textBuf.length() + sepLen >= MAX_CONTENT_LENGTH) {
+                break;
+            }
+            if (sepLen == 1) {
+                textBuf.append(' ');
+            }
+            int start = textBuf.length();
+            String val = cell.text;
+            if (start + val.length() > MAX_CONTENT_LENGTH) {
+                val = val.substring(0, MAX_CONTENT_LENGTH - start);
+            }
+            textBuf.append(val);
+            int end = textBuf.length();
+
+            // セル内空白のみ除去＋日付表記ゆらぎ展開、セル境界は制御文字 U+001F で分離して誤マッチを防止
+            String compactCell = buildCompactTextWithDateVariants(val);
+            if (!compactCell.isEmpty() && compactBuf.length() < MAX_CONTENT_LENGTH) {
+                if (compactBuf.length() > 0) {
+                    compactBuf.append(CELL_BOUNDARY_SEP);
+                }
+                int remain = MAX_CONTENT_LENGTH - compactBuf.length();
+                if (compactCell.length() > remain) {
+                    compactBuf.append(compactCell, 0, remain);
+                } else {
+                    compactBuf.append(compactCell);
+                }
+            }
+
+            if (cell.colLetters != null && !cell.colLetters.isEmpty()) {
+                if (mapBuf.length() > 0) {
+                    mapBuf.append(';');
+                }
+                mapBuf.append(cell.colLetters).append(':').append(start).append(':').append(end);
+                singleCol = cell.colLetters;
+            }
+            cellCount++;
+        }
+
+        String defaultLocation = (cellCount == 1 && singleCol != null)
+                ? (singleCol + rowNum)
+                : ("行 " + rowNum);
+        return new RowBuildResult(textBuf.toString(), compactBuf.toString(), mapBuf.toString(), defaultLocation);
+    }
+
+    public static String colIndexToLetters(int colIndex) {
+        if (colIndex < 0) {
+            return "A";
+        }
+        StringBuilder sb = new StringBuilder(3);
+        int n = colIndex;
+        while (n >= 0) {
+            sb.append((char) ('A' + (n % 26)));
+            n = (n / 26) - 1;
+        }
+        return sb.reverse().toString();
+    }
+
+    public static int lettersToColIndex(String letters) {
+        if (letters == null || letters.isEmpty()) {
+            return 0;
+        }
+        int result = 0;
+        for (int i = 0; i < letters.length(); i++) {
+            char c = Character.toUpperCase(letters.charAt(i));
+            if (c >= 'A' && c <= 'Z') {
+                result = result * 26 + (c - 'A' + 1);
+            }
+        }
+        return Math.max(0, result - 1);
+    }
+
+    private static String extractColumnLettersFromRef(String ref) {
+        if (ref == null || ref.isEmpty()) {
+            return null;
+        }
+        int i = 0;
+        while (i < ref.length()) {
+            char c = ref.charAt(i);
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+                i++;
+            } else {
+                break;
+            }
+        }
+        return i == 0 ? null : ref.substring(0, i).toUpperCase(Locale.ROOT);
+    }
+
     private static XMLInputFactory createSecureXmlInputFactory() {
         XMLInputFactory factory = XMLInputFactory.newInstance();
         try {
             factory.setProperty(XMLInputFactory.SUPPORT_DTD, Boolean.FALSE);
         } catch (IllegalArgumentException ignored) {
-            // 実装によって未対応の場合は無視
+            // 未対応実装時は無視
         }
         try {
             factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, Boolean.FALSE);
         } catch (IllegalArgumentException ignored) {
-            // 実装によって未対応の場合は無視
+            // 未対応実装時は無視
         }
         return factory;
     }
 
     /**
-     * xl/workbook.xml を解析し、rId → シート名 のマップを構築する。
+     * xl/workbook.xml を解析し、シート定義順マップと date1904 フラグを取得する。
      */
-    private static Map<String, String> parseWorkbookSheetMap(
+    private static WorkbookMeta parseWorkbookMeta(
             ZipFile zipFile,
             Map<String, ZipEntry> entryMap,
-            XMLInputFactory xmlFactory) {
-        Map<String, String> map = new HashMap<String, String>();
+            XMLInputFactory xmlFactory) throws IOException {
+        WorkbookMeta meta = new WorkbookMeta();
         ZipEntry entry = entryMap.get("xl/workbook.xml");
         if (entry == null) {
-            return map;
+            throw new IOException("xl/workbook.xml が見つかりません");
         }
 
         XMLStreamReader reader = null;
@@ -238,34 +1055,41 @@ public class XlsxShapeExtractor {
             reader = xmlFactory.createXMLStreamReader(is);
             while (reader.hasNext()) {
                 int event = reader.next();
-                if (event == XMLStreamConstants.START_ELEMENT && "sheet".equals(reader.getLocalName())) {
-                    String name = reader.getAttributeValue(null, "name");
-                    String rId = findAttributeByLocalName(reader, "id");
-                    if (rId != null && name != null) {
-                        map.put(rId, name);
+                if (event == XMLStreamConstants.START_ELEMENT) {
+                    String localName = reader.getLocalName();
+                    if ("sheet".equals(localName)) {
+                        String name = reader.getAttributeValue(null, "name");
+                        String rId = findAttributeByLocalName(reader, "id");
+                        if (rId != null && name != null) {
+                            meta.rIdToSheetName.put(rId, name);
+                        }
+                    } else if ("workbookPr".equals(localName)) {
+                        String d1904 = reader.getAttributeValue(null, "date1904");
+                        if ("1".equals(d1904) || "true".equalsIgnoreCase(d1904)) {
+                            meta.date1904 = true;
+                        }
                     }
                 }
             }
-        } catch (Exception ignored) {
-            // 個別XMLの不整合時は可能な範囲のマップを返す
+        } catch (XMLStreamException e) {
+            throw new IOException("XML解析エラー (xl/workbook.xml): " + e.getMessage(), e);
         } finally {
             closeQuietly(reader);
         }
-        return map;
+        return meta;
     }
 
     /**
-     * xl/_rels/workbook.xml.rels を解析し、シートXMLパス（小文字）→ シート名 のマップを構築する。
+     * xl/_rels/workbook.xml.rels を解析し、rId → シートXMLパス（小文字）マップを構築する。
      */
-    private static Map<String, String> parseWorkbookRels(
+    private static Map<String, String> parseWorkbookRelsToPathMap(
             ZipFile zipFile,
             Map<String, ZipEntry> entryMap,
-            Map<String, String> rIdToSheetName,
-            XMLInputFactory xmlFactory) {
-        Map<String, String> sheetPathToName = new HashMap<String, String>();
+            XMLInputFactory xmlFactory) throws IOException {
+        Map<String, String> rIdToPath = new HashMap<String, String>();
         ZipEntry entry = entryMap.get("xl/_rels/workbook.xml.rels");
         if (entry == null) {
-            return sheetPathToName;
+            throw new IOException("xl/_rels/workbook.xml.rels が見つかりません");
         }
 
         XMLStreamReader reader = null;
@@ -277,35 +1101,32 @@ public class XlsxShapeExtractor {
                     String id = reader.getAttributeValue(null, "Id");
                     String target = reader.getAttributeValue(null, "Target");
                     if (id != null && target != null) {
-                        String sheetName = rIdToSheetName.get(id);
-                        if (sheetName != null) {
-                            String resolved = resolveZipPath("xl/", target).toLowerCase(Locale.ROOT);
-                            sheetPathToName.put(resolved, sheetName);
-                        }
+                        String resolved = resolveZipPath("xl/", target).toLowerCase(Locale.ROOT);
+                        rIdToPath.put(id, resolved);
                     }
                 }
             }
-        } catch (Exception ignored) {
-            // 不整合時は取得済みマップを返す
+        } catch (XMLStreamException e) {
+            throw new IOException("XML解析エラー (xl/_rels/workbook.xml.rels): " + e.getMessage(), e);
         } finally {
             closeQuietly(reader);
         }
-        return sheetPathToName;
+        return rIdToPath;
     }
 
     /**
-     * シートの .rels ファイルを解析し、紐づく drawing / comments XML とシート名を対応付ける。
+     * シートまたはdrawingの .rels ファイルを解析し、関連XML（drawing/comments/chart/diagram）とシート名を対応付ける。
      */
-    private static void parseSheetRels(
+    private static void parseRelsForSheet(
             ZipFile zipFile,
             Map<String, ZipEntry> entryMap,
-            String sheetPath,
+            String ownerPath,
             String sheetName,
             Map<String, String> targetPathToSheetName,
-            XMLInputFactory xmlFactory) {
-        int lastSlash = sheetPath.lastIndexOf('/');
-        String dir = lastSlash >= 0 ? sheetPath.substring(0, lastSlash + 1) : "";
-        String fileName = lastSlash >= 0 ? sheetPath.substring(lastSlash + 1) : sheetPath;
+            XMLInputFactory xmlFactory) throws IOException {
+        int lastSlash = ownerPath.lastIndexOf('/');
+        String dir = lastSlash >= 0 ? ownerPath.substring(0, lastSlash + 1) : "";
+        String fileName = lastSlash >= 0 ? ownerPath.substring(lastSlash + 1) : ownerPath;
         String relsPath = (dir + "_rels/" + fileName + ".rels").toLowerCase(Locale.ROOT);
 
         ZipEntry relsEntry = entryMap.get(relsPath);
@@ -327,38 +1148,36 @@ public class XlsxShapeExtractor {
                     String typeLower = type == null ? "" : type.toLowerCase(Locale.ROOT);
                     if (typeLower.endsWith("/drawing")
                             || typeLower.endsWith("/comments")
-                            || typeLower.endsWith("/threadedcomments")) {
+                            || typeLower.endsWith("/threadedcomments")
+                            || typeLower.endsWith("/chart")
+                            || typeLower.endsWith("/diagramdata")) {
                         String resolved = resolveZipPath(dir, target).toLowerCase(Locale.ROOT);
                         targetPathToSheetName.put(resolved, sheetName);
                     }
                 }
             }
-        } catch (Exception ignored) {
-            // 個別シートのrels読み込み失敗は無視して継続
+        } catch (XMLStreamException e) {
+            throw new IOException("XML解析エラー (" + relsPath + "): " + e.getMessage(), e);
         } finally {
             closeQuietly(reader);
         }
     }
 
     /**
-     * drawing*.xml をStAXでストリーミング解析し、各図形（xdr:sp / xdr:grpSp内ネスト含む）の
-     * テキストを抽出する。mc:Fallback内の重複定義は除外する。
+     * drawing*.xml をStAXでストリーミング解析し、各図形（xdr:sp / xdr:grpSp内ネスト含む）のテキストを抽出する。
      */
     private static void extractDrawingXml(
             ZipFile zipFile,
             ZipEntry entry,
             String sheetName,
             XMLInputFactory xmlFactory,
-            Consumer<ExtractedItem> consumer) {
+            Consumer<ExtractedItem> consumer) throws IOException {
         XMLStreamReader reader = null;
         try (InputStream is = zipFile.getInputStream(entry)) {
             reader = xmlFactory.createXMLStreamReader(is);
 
-            // mc:Fallback 内の重複図形をスキップするためのネスト深度
             int fallbackDepth = 0;
-            // xdr:sp のネスト深度（通常1だがグループ内ネストにも対応）
             int spDepth = 0;
-            // xdr:graphicFrame のネスト深度（SmartArt・図形内テーブル等）
             int graphicFrameDepth = 0;
             boolean inTextElement = false;
 
@@ -437,22 +1256,144 @@ public class XlsxShapeExtractor {
                     }
                 }
             }
-        } catch (Exception ignored) {
-            // 一部図形XMLが破損していてもファイル全体の処理を継続する
+        } catch (XMLStreamException e) {
+            throw new IOException("XML解析エラー (" + entry.getName() + "): " + e.getMessage(), e);
         } finally {
             closeQuietly(reader);
         }
     }
 
     /**
-     * comments*.xml をStAXでストリーミング解析し、各セルコメント（</comment>境界）を抽出する。
+     * charts/chart*.xml からグラフタイトルおよびテキスト要素（&lt;a:t&gt; / &lt;c:title&gt;内&lt;c:v&gt;）を抽出する。
+     */
+    private static void extractChartXml(
+            ZipFile zipFile,
+            ZipEntry entry,
+            String sheetName,
+            XMLInputFactory xmlFactory,
+            Consumer<ExtractedItem> consumer) throws IOException {
+        XMLStreamReader reader = null;
+        try (InputStream is = zipFile.getInputStream(entry)) {
+            reader = xmlFactory.createXMLStreamReader(is);
+
+            int titleDepth = 0;
+            boolean inP = false;
+            boolean inAT = false;
+            boolean inTitleV = false;
+            StringBuilder chartBuffer = new StringBuilder();
+            StringBuilder paraBuffer = new StringBuilder();
+
+            while (reader.hasNext()) {
+                int event = reader.next();
+                if (event == XMLStreamConstants.START_ELEMENT) {
+                    String localName = reader.getLocalName();
+                    if ("title".equals(localName)) {
+                        titleDepth++;
+                    } else if ("p".equals(localName)) {
+                        inP = true;
+                        paraBuffer.setLength(0);
+                    } else if ("t".equals(localName) && inP) {
+                        inAT = true;
+                    } else if ("v".equals(localName) && titleDepth > 0) {
+                        inTitleV = true;
+                        paraBuffer.setLength(0);
+                    }
+                } else if (event == XMLStreamConstants.CHARACTERS || event == XMLStreamConstants.CDATA) {
+                    if (inAT || inTitleV) {
+                        paraBuffer.append(reader.getText());
+                    }
+                } else if (event == XMLStreamConstants.END_ELEMENT) {
+                    String localName = reader.getLocalName();
+                    if ("t".equals(localName)) {
+                        inAT = false;
+                    } else if ("p".equals(localName)) {
+                        inP = false;
+                        appendParagraphToShape(chartBuffer, paraBuffer);
+                    } else if ("v".equals(localName) && inTitleV) {
+                        inTitleV = false;
+                        appendParagraphToShape(chartBuffer, paraBuffer);
+                    } else if ("title".equals(localName)) {
+                        if (titleDepth > 0) {
+                            titleDepth--;
+                        }
+                    }
+                }
+            }
+            emitIfNotBlank(sheetName, LOCATION_CHART, TYPE_SHAPE, chartBuffer, consumer);
+        } catch (XMLStreamException e) {
+            throw new IOException("XML解析エラー (" + entry.getName() + "): " + e.getMessage(), e);
+        } finally {
+            closeQuietly(reader);
+        }
+    }
+
+    /**
+     * diagrams/data*.xml（SmartArt）から各ノード（&lt;dgm:pt&gt;）内のテキスト（&lt;a:t&gt;）を抽出する。
+     */
+    private static void extractDiagramXml(
+            ZipFile zipFile,
+            ZipEntry entry,
+            String sheetName,
+            XMLInputFactory xmlFactory,
+            Consumer<ExtractedItem> consumer) throws IOException {
+        XMLStreamReader reader = null;
+        try (InputStream is = zipFile.getInputStream(entry)) {
+            reader = xmlFactory.createXMLStreamReader(is);
+
+            boolean inPt = false;
+            boolean inT = false;
+            StringBuilder ptBuffer = new StringBuilder();
+            StringBuilder paraBuffer = new StringBuilder();
+
+            while (reader.hasNext()) {
+                int event = reader.next();
+                if (event == XMLStreamConstants.START_ELEMENT) {
+                    String localName = reader.getLocalName();
+                    if ("pt".equals(localName)) {
+                        inPt = true;
+                        ptBuffer.setLength(0);
+                        paraBuffer.setLength(0);
+                    } else if (inPt && "p".equals(localName)) {
+                        paraBuffer.setLength(0);
+                    } else if (inPt && "t".equals(localName)) {
+                        inT = true;
+                    }
+                } else if (event == XMLStreamConstants.CHARACTERS || event == XMLStreamConstants.CDATA) {
+                    if (inPt && inT) {
+                        paraBuffer.append(reader.getText());
+                    }
+                } else if (event == XMLStreamConstants.END_ELEMENT) {
+                    String localName = reader.getLocalName();
+                    if ("t".equals(localName)) {
+                        inT = false;
+                    } else if (inPt && "p".equals(localName)) {
+                        appendParagraphToShape(ptBuffer, paraBuffer);
+                    } else if ("pt".equals(localName)) {
+                        if (inPt) {
+                            appendParagraphToShape(ptBuffer, paraBuffer);
+                            emitIfNotBlank(sheetName, LOCATION_SMARTART, TYPE_SHAPE, ptBuffer, consumer);
+                            ptBuffer.setLength(0);
+                            inPt = false;
+                        }
+                    }
+                }
+            }
+        } catch (XMLStreamException e) {
+            throw new IOException("XML解析エラー (" + entry.getName() + "): " + e.getMessage(), e);
+        } finally {
+            closeQuietly(reader);
+        }
+    }
+
+    /**
+     * comments*.xml をStAXでストリーミング解析し、各セルコメントを抽出する。
      */
     private static void extractCommentsXml(
             ZipFile zipFile,
             ZipEntry entry,
             String sheetName,
             XMLInputFactory xmlFactory,
-            Consumer<ExtractedItem> consumer) {
+            Consumer<ExtractedItem> consumer) throws IOException {
         XMLStreamReader reader = null;
         try (InputStream is = zipFile.getInputStream(entry)) {
             reader = xmlFactory.createXMLStreamReader(is);
@@ -494,8 +1435,8 @@ public class XlsxShapeExtractor {
                     }
                 }
             }
-        } catch (Exception ignored) {
-            // 個別コメントXMLの破損時は無視して継続
+        } catch (XMLStreamException e) {
+            throw new IOException("XML解析エラー (" + entry.getName() + "): " + e.getMessage(), e);
         } finally {
             closeQuietly(reader);
         }
@@ -509,7 +1450,7 @@ public class XlsxShapeExtractor {
             ZipEntry entry,
             String sheetName,
             XMLInputFactory xmlFactory,
-            Consumer<ExtractedItem> consumer) {
+            Consumer<ExtractedItem> consumer) throws IOException {
         XMLStreamReader reader = null;
         try (InputStream is = zipFile.getInputStream(entry)) {
             reader = xmlFactory.createXMLStreamReader(is);
@@ -551,16 +1492,13 @@ public class XlsxShapeExtractor {
                     }
                 }
             }
-        } catch (Exception ignored) {
-            // 個別スレッドコメントXMLの破損時は無視して継続
+        } catch (XMLStreamException e) {
+            throw new IOException("XML解析エラー (" + entry.getName() + "): " + e.getMessage(), e);
         } finally {
             closeQuietly(reader);
         }
     }
 
-    /**
-     * 段落バッファの内容を図形バッファへ連結する（段落間は半角スペース区切り）。
-     */
     private static void appendParagraphToShape(StringBuilder shapeBuffer, StringBuilder paragraphBuffer) {
         if (paragraphBuffer.length() == 0) {
             return;
@@ -575,9 +1513,6 @@ public class XlsxShapeExtractor {
         paragraphBuffer.setLength(0);
     }
 
-    /**
-     * 空でないテキストを抽出結果としてコールバックへ通知する。
-     */
     private static void emitIfNotBlank(
             String sheetName,
             String location,
@@ -601,12 +1536,7 @@ public class XlsxShapeExtractor {
         boolean prevSpace = false;
         for (int i = 0; i < raw.length(); i++) {
             char c = raw.charAt(i);
-            if (c == '\r' || c == '\n' || c == '\t') {
-                if (!prevSpace && sb.length() > 0) {
-                    sb.append(' ');
-                    prevSpace = true;
-                }
-            } else if (c == ' ') {
+            if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
                 if (!prevSpace && sb.length() > 0) {
                     sb.append(' ');
                     prevSpace = true;
@@ -623,9 +1553,6 @@ public class XlsxShapeExtractor {
         return sb.substring(0, end);
     }
 
-    /**
-     * 名前空間に依存せずローカル属性名で属性値を取得する。
-     */
     private static String findAttributeByLocalName(XMLStreamReader reader, String localName) {
         int count = reader.getAttributeCount();
         for (int i = 0; i < count; i++) {
@@ -636,23 +1563,12 @@ public class XlsxShapeExtractor {
         return null;
     }
 
-    /**
-     * ZIP内の相対パス（../ や先頭スラッシュ含む）を正規化する。
-     */
     private static String resolveZipPath(String baseDir, String target) {
         String unified = target.replace('\\', '/');
-        String combined;
-        if (unified.startsWith("/")) {
-            combined = unified.substring(1);
-        } else {
-            combined = baseDir + unified;
-        }
+        String combined = unified.startsWith("/") ? unified.substring(1) : (baseDir + unified);
         return normalizeZipPath(combined);
     }
 
-    /**
-     * ZIPパス内の "." / ".." / 重複スラッシュを解決する。
-     */
     private static String normalizeZipPath(String path) {
         String unified = path.replace('\\', '/');
         String[] parts = unified.split("/");
@@ -679,9 +1595,30 @@ public class XlsxShapeExtractor {
         return sb.toString();
     }
 
-    /**
-     * XMLStreamReaderを安全にクローズする。
-     */
+    private static int parsePositiveInt(String s, int fallback) {
+        if (s == null || s.isEmpty()) {
+            return fallback;
+        }
+        try {
+            int v = Integer.parseInt(s.trim());
+            return v > 0 ? v : fallback;
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    private static int parseNonNegativeInt(String s, int fallback) {
+        if (s == null || s.isEmpty()) {
+            return fallback;
+        }
+        try {
+            int v = Integer.parseInt(s.trim());
+            return v >= 0 ? v : fallback;
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
     private static void closeQuietly(XMLStreamReader reader) {
         if (reader != null) {
             try {

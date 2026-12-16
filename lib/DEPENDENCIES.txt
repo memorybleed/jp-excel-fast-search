@@ -1,59 +1,51 @@
 ================================================================================
- 依存ライブラリ一覧（すべて JDK 8 ネイティブ互換）
+ 依存ライブラリ一覧（全8個・すべて JDK 8 ネイティブ互換 / 合計 約10.26 MB）
 ================================================================================
+
+※ .xlsx / .xlsm のセル・日付・図形・グラフ・SmartArt・コメント抽出は JDK 8 標準の
+   ZipFile + StAX で、日本語 1〜2文字 N-Gram 分割は lucene-core 単体で内製実装しているため、
+   fastexcel-reader / aalto-xml / stax2-api / commons-compress / lucene-analyzers-common
+   の 5 JAR は不要です。
 
 オフライン現場環境へ配置する前に、オンライン環境で download_libs.bat を実行するか、
 以下の JAR ファイルを Maven Central から取得して本フォルダ（lib\）へ配置してください。
 
 --------------------------------------------------------------------------------
-1. 主要ライブラリ（4件）
+1. 必須ライブラリ（4件・約 7.2 MB）※これのみで基本の .xlsx / .xls 検索が動作
 --------------------------------------------------------------------------------
 
-[1] org.dhatim:fastexcel-reader:0.16.6
-    役割: .xlsx / .xlsm セルデータのStAXストリーミング高速読み込み（JDK 8 最終対応版 / class v52）
-    URL : https://repo1.maven.org/maven2/org/dhatim/fastexcel-reader/0.16.6/fastexcel-reader-0.16.6.jar
-
-[2] org.apache.poi:poi:5.2.5
-    役割: 旧形式バイナリ .xls の HSSFEventFactory イベント駆動読み込み（TextObjectRecord対応）
-    URL : https://repo1.maven.org/maven2/org/apache/poi/poi/5.2.5/poi-5.2.5.jar
-
-[3] org.apache.lucene:lucene-core:8.11.4
-    役割: ローカル転置インデックス構築・ミリ秒級高速検索（JDK 8 対応LTS）
+[1] org.apache.lucene:lucene-core:8.11.4
+    役割: ローカル転置インデックス構築・ソート・高速検索（JDK 8 対応LTS）
     URL : https://repo1.maven.org/maven2/org/apache/lucene/lucene-core/8.11.4/lucene-core-8.11.4.jar
 
-[4] org.apache.lucene:lucene-analyzers-common:8.11.4
-    役割: NGramTokenizer による日本語任意部分一致トークン化
-    URL : https://repo1.maven.org/maven2/org/apache/lucene/lucene-analyzers-common/8.11.4/lucene-analyzers-common-8.11.4.jar
+[2] org.apache.poi:poi:5.2.5
+    役割: 旧形式バイナリ .xls の HSSFEventFactory イベント駆動読み込み
+    URL : https://repo1.maven.org/maven2/org/apache/poi/poi/5.2.5/poi-5.2.5.jar
 
---------------------------------------------------------------------------------
-2. 実行時推移的依存ライブラリ（FastExcel / POI 5.2.5 の動作に必要）
---------------------------------------------------------------------------------
-
---- FastExcel Reader 0.16.6 用 ---
-[5] com.fasterxml:aalto-xml:1.3.2
-    URL : https://repo1.maven.org/maven2/com/fasterxml/aalto-xml/1.3.2/aalto-xml-1.3.2.jar
-
-[6] org.codehaus.woodstox:stax2-api:4.2.1
-    URL : https://repo1.maven.org/maven2/org/codehaus/woodstox/stax2-api/4.2.1/stax2-api-4.2.1.jar
-
-[7] org.apache.commons:commons-compress:1.25.0
-    URL : https://repo1.maven.org/maven2/org/apache/commons/commons-compress/1.25.0/commons-compress-1.25.0.jar
-
---- Apache POI 5.2.5 用 ---
-[8] commons-io:commons-io:2.15.0
+[3] commons-io:commons-io:2.15.0
+    役割: Apache POI 5.2.5 のバイナリI/Oユーティリティ（必須）
     URL : https://repo1.maven.org/maven2/commons-io/commons-io/2.15.0/commons-io-2.15.0.jar
 
-[9] commons-codec:commons-codec:1.16.0
+[4] org.apache.logging.log4j:log4j-api:2.21.1
+    役割: Apache POI 5.2.5 の内部ロギングAPI（必須）
+    URL : https://repo1.maven.org/maven2/org/apache/logging/log4j/log4j-api/2.21.1/log4j-api-2.21.1.jar
+
+--------------------------------------------------------------------------------
+2. 推奨（非必須）ライブラリ（4件・約 3.1 MB）
+   ※ Apache POI 5.2.5 の公式推移的依存です。通常の .xls / .xlsx では未ロードでも動作しますが、
+     特殊な旧形式 .xls や SelfTest（数式評価等）での ClassNotFoundException を防ぐため
+     通常は同梱したまま運用することを推奨します。極限まで容量を削りたい場合のみ
+     現場の全 .xls で検証したうえで除外可能です。
+--------------------------------------------------------------------------------
+
+[5] commons-codec:commons-codec:1.16.0
     URL : https://repo1.maven.org/maven2/commons-codec/commons-codec/1.16.0/commons-codec-1.16.0.jar
 
-[10] org.apache.commons:commons-collections4:4.4
-     URL : https://repo1.maven.org/maven2/org/apache/commons/commons-collections4/4.4/commons-collections4-4.4.jar
+[6] org.apache.commons:commons-collections4:4.4
+    URL : https://repo1.maven.org/maven2/org/apache/commons/commons-collections4/4.4/commons-collections4-4.4.jar
 
-[11] org.apache.commons:commons-math3:3.6.1
-     URL : https://repo1.maven.org/maven2/org/apache/commons/commons-math3/3.6.1/commons-math3-3.6.1.jar
+[7] org.apache.commons:commons-math3:3.6.1
+    URL : https://repo1.maven.org/maven2/org/apache/commons/commons-math3/3.6.1/commons-math3-3.6.1.jar
 
-[12] com.zaxxer:SparseBitSet:1.3
-     URL : https://repo1.maven.org/maven2/com/zaxxer/SparseBitSet/1.3/SparseBitSet-1.3.jar
-
-[13] org.apache.logging.log4j:log4j-api:2.21.1
-     URL : https://repo1.maven.org/maven2/org/apache/logging/log4j/log4j-api/2.21.1/log4j-api-2.21.1.jar
+[8] com.zaxxer:SparseBitSet:1.3
+    URL : https://repo1.maven.org/maven2/com/zaxxer/SparseBitSet/1.3/SparseBitSet-1.3.jar

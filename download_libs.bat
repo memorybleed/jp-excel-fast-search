@@ -11,14 +11,14 @@ endlocal & exit /b %RC%
 setlocal
 
 REM ============================================================================
-REM  依存JAR 一括ダウンロードスクリプト（オンライン事前準備用）
+REM  依存JAR 一括ダウンロードスクリプト（オンライン事前準備用・全8個）
 REM  取得した lib フォルダごとオフライン現場環境へコピーして使用してください。
 REM ============================================================================
 
 set "LIB_DIR=%~dp0lib"
 if not exist "%LIB_DIR%" mkdir "%LIB_DIR%"
 
-echo [情報] Maven Central から JDK 8 対応の依存JARをダウンロードします...
+echo [情報] Maven Central から JDK 8 対応の依存JAR（全8個）をダウンロードします...
 echo [情報] 保存先: %LIB_DIR%
 echo.
 
@@ -26,13 +26,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;" ^
   "$base = 'https://repo1.maven.org/maven2';" ^
   "$libs = @(" ^
-  "  'org/dhatim/fastexcel-reader/0.16.6/fastexcel-reader-0.16.6.jar'," ^
-  "  'org/apache/poi/poi/5.2.5/poi-5.2.5.jar'," ^
   "  'org/apache/lucene/lucene-core/8.11.4/lucene-core-8.11.4.jar'," ^
-  "  'org/apache/lucene/lucene-analyzers-common/8.11.4/lucene-analyzers-common-8.11.4.jar'," ^
-  "  'com/fasterxml/aalto-xml/1.3.2/aalto-xml-1.3.2.jar'," ^
-  "  'org/codehaus/woodstox/stax2-api/4.2.1/stax2-api-4.2.1.jar'," ^
-  "  'org/apache/commons/commons-compress/1.25.0/commons-compress-1.25.0.jar'," ^
+  "  'org/apache/poi/poi/5.2.5/poi-5.2.5.jar'," ^
   "  'commons-io/commons-io/2.15.0/commons-io-2.15.0.jar'," ^
   "  'commons-codec/commons-codec/1.16.0/commons-codec-1.16.0.jar'," ^
   "  'org/apache/commons/commons-collections4/4.4/commons-collections4-4.4.jar'," ^
@@ -60,6 +55,6 @@ if errorlevel 1 (
 )
 
 echo.
-echo [完了] すべての依存JARを lib フォルダに配置しました。
+echo [完了] すべての依存JAR（全8個）を lib フォルダに配置しました。
 endlocal
 exit /b 0

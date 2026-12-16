@@ -1,7 +1,8 @@
 # Windows バッチファイルは常に CRLF を維持する
 *.bat text eol=crlf
 
-# Java ソースおよびドキュメントは LF に統一する
+# Java ソース・設定ファイル・ドキュメントは LF に統一する
 *.java text eol=lf
+*.conf text eol=lf
 *.md text eol=lf
 *.txt text eol=lf

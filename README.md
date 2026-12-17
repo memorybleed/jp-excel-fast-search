@@ -53,7 +53,8 @@ search4excel/
 │   ├── JapaneseExcelAnalyzer.java         # NFKC・波ダッシュ正規化 + 内蔵 1〜2文字 N-Gram
 │   ├── XlsxShapeExtractor.java            # .xlsx セル（日付・列座標）・図形・グラフ・SmartArt・コメント抽出
 │   ├── ExcelIncrementalIndexer.java       # 差分インデックス構築エンジン（.xlsx / .xls 両対応）
-│   └── ExcelFastSearcher.java             # 高速検索クライアント（設定自動実行・ROW/FILEスコープ・CSV出力）
+│   ├── ExcelFastSearcher.java             # 高速検索クライアント（設定自動実行・ROW/FILEスコープ・CSV出力）
+│   └── XlsDiagnostic.java                 # 解析に失敗する .xls の原因レコード診断（読み取り専用）
 ├── test/
 │   └── SelfTest.java                      # JDK 8 単体動作の自動回帰テスト
 ├── search4excel.conf                      # 全体設定（インデックス対象・除外・検索上限・CSV命名）
@@ -63,6 +64,7 @@ search4excel/
 ├── run_indexer.bat                        # バックグラウンド低優先度 差分更新スクリプト
 ├── run_search.bat                         # 検索クライアント起動スクリプト
 ├── run_tests.bat                          # 自動回帰テスト実行スクリプト
+├── run_diag.bat                           # .xls 診断ツール起動スクリプト
 └── download_libs.bat                      # 事前準備用 依存JAR一括取得スクリプト
 ```
 
@@ -110,3 +112,10 @@ REM 同一ファイル単位（別行・別シート間）でのAND検索
 run_search.bat -q "収入保障 売上推移グラフ" --scope file -o AUTO
 ```
 出力される CSV は UTF-8（BOM付き）のため、Microsoft Excel で直接開いても日本語が文字化けしません。
+
+### 4. 解析に失敗する .xls の診断
+インデックス構築時に `.xls` の解析エラー（例: `Invalid compressFlag`）が出た場合、原因レコードを特定できます。ファイルは読み取り専用で開き、セルの内容は出力しません。
+```bat
+run_diag.bat "D:\DocsA\対象ファイル.xls"
+```
+最終行の `SUMMARY` に、失敗件数・最初の失敗レコード・共有文字列テーブル（SST）の検査結果が表示されます。

@@ -54,6 +54,7 @@ search4excel/
 │   ├── XlsxShapeExtractor.java            # .xlsx セル（日付・列座標）・図形・グラフ・SmartArt・コメント抽出
 │   ├── ExcelIncrementalIndexer.java       # 差分インデックス構築エンジン（.xlsx / .xls 両対応）
 │   ├── ExcelFastSearcher.java             # 高速検索クライアント（設定自動実行・ROW/FILEスコープ・CSV出力）
+│   ├── XlsWorkbookStream.java             # .xls 共有文字列（SST）の独自読取（POI のふりがな長誤読を回避）
 │   └── XlsDiagnostic.java                 # 解析に失敗する .xls の原因レコード診断（読み取り専用）
 ├── test/
 │   └── SelfTest.java                      # JDK 8 単体動作の自動回帰テスト
@@ -89,7 +90,7 @@ REM 特定フォルダのみ一時更新（他フォルダのインデックス�
 run_indexer.bat "D:\DocsA" --foreground
 ```
 
-> **※ 旧バージョンからのアップグレード時の注意**: ソート・フォルダ絞り込み・列座標・FILE単位AND用 DocValues・日付/累計時間フォーマット等の導入に伴い、インデックススキーマバージョン（`schema_version=3`）が管理されています。旧バージョン（v1/v2）のインデックスは次回の `run_indexer.bat` 実行時にスキーマ不一致を自動検知して全量再構築されます（対象フォルダがすべて到達可能な場合）。手動で明示的に作り直す場合は `run_indexer.bat --foreground --full` を実行してください。
+> **※ 旧バージョンからのアップグレード時の注意**: ソート・フォルダ絞り込み・列座標・FILE単位AND用 DocValues・日付/累計時間フォーマット等の導入に伴い、インデックススキーマバージョン（`schema_version=4`）が管理されています。旧バージョン（v1〜v3）のインデックスは次回の `run_indexer.bat` 実行時にスキーマ不一致を自動検知して全量再構築されます（対象フォルダがすべて到達可能な場合）。手動で明示的に作り直す場合は `run_indexer.bat --foreground --full` を実行してください。
 
 ### 3. 高速検索の実行
 

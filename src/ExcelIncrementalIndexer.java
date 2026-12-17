@@ -73,14 +73,13 @@ import org.apache.poi.hssf.record.NumberRecord;
 import org.apache.poi.hssf.record.ObjRecord;
 import org.apache.poi.hssf.record.RKRecord;
 import org.apache.poi.hssf.record.Record;
-import org.apache.poi.hssf.record.SSTRecord;
 import org.apache.poi.hssf.record.SharedFormulaRecord;
 import org.apache.poi.hssf.record.StringRecord;
 import org.apache.poi.hssf.record.SubRecord;
 import org.apache.poi.hssf.record.TableRecord;
 import org.apache.poi.hssf.record.TextObjectRecord;
-import org.apache.poi.hssf.record.common.UnicodeString;
 import org.apache.poi.hssf.usermodel.HSSFRichTextString;
+import org.apache.poi.hssf.usermodel.HSSFWorkbook;
 import org.apache.poi.poifs.filesystem.POIFSFileSystem;
 import org.apache.poi.ss.usermodel.CellType;
 import org.apache.poi.ss.usermodel.DateUtil;
@@ -122,7 +121,7 @@ public class ExcelIncrementalIndexer {
     public static final String DV_FILE_PATH = "dv_file_path";
 
     /** インデックススキーマバージョン（構造・圧縮形式変更時にインクリメントし自動全量再構築をトリガー） */
-    public static final int INDEX_SCHEMA_VERSION = 3;
+    public static final int INDEX_SCHEMA_VERSION = 4;
 
     /** manifest.dat のスキーマバージョンヘッダ接頭辞 */
     private static final String SCHEMA_HEADER_PREFIX = "# schema_version=";
@@ -768,7 +767,7 @@ public class ExcelIncrementalIndexer {
         if (format == ExcelFormat.XLSX_ZIP) {
             partialFailure = indexXlsxFile(file, filePathStr, dirPath, fileName, writer, oldDeleted, addedDocs);
         } else {
-            indexXlsFile(file, filePathStr, dirPath, fileName, writer, oldDeleted, addedDocs);
+            partialFailure = indexXlsFile(file, filePathStr, dirPath, fileName, writer, oldDeleted, addedDocs);
         }
 
         // ファイル名自体を検索可能ドキュメント（種別: FILE）として登録
@@ -860,8 +859,11 @@ public class ExcelIncrementalIndexer {
     /**
      * .xls（バイナリBIFF8形式）をPOI HSSFEventFactory + FormatTrackingHSSFListener で抽出する。
      * 暗号化ファイル（EncryptedPackage / FilePassRecord）は警告ログのみ出力してファイル名登録で正常完了させる。
+     * 共有文字列（SST）は POI のふりがな長誤読を避けるため XlsWorkbookStream で独自に読み取る。
+     *
+     * @return 共有文字列の一部が読み取れなかった場合 true（部分失敗）
      */
-    private void indexXlsFile(
+    private boolean indexXlsFile(
             File file,
             final String filePathStr,
             final String dirPath,
@@ -873,7 +875,7 @@ public class ExcelIncrementalIndexer {
             // パスワード暗号化された .xlsx は OLE2 コンテナ内に EncryptedPackage エントリを持つ
             if (fs.getRoot().hasEntry("EncryptedPackage")) {
                 logger.warn("暗号化Excelファイルのため本文抽出をスキップ（ファイル名のみ登録）: " + filePathStr);
-                return;
+                return false;
             }
 
             ensureOldDeleted(writer, filePathStr, oldDeleted);
@@ -887,12 +889,23 @@ public class ExcelIncrementalIndexer {
             request.addListenerForAllRecords(formatListener);
 
             HSSFEventFactory factory = new HSSFEventFactory();
-            factory.processWorkbookEvents(request, fs);
-            listener.flushPendingRow();
-            listener.rethrowIfError();
+            String entryName = HSSFWorkbook.getWorkbookDirEntryName(fs.getRoot());
+            try (XlsWorkbookStream workbookStream =
+                    new XlsWorkbookStream(fs.getRoot().createDocumentInputStream(entryName))) {
+                listener.setSharedStrings(workbookStream.getStrings());
+                factory.processEvents(request, workbookStream);
+                listener.flushPendingRow();
+                listener.rethrowIfError();
+                if (workbookStream.getSstError() != null) {
+                    logger.warn("共有文字列の一部が読取不可（読取済み分は保持・部分失敗扱い）: "
+                            + filePathStr + " -> " + workbookStream.getSstError());
+                    return true;
+                }
+            }
         } catch (EncryptedWorkbookSignal | EncryptedDocumentException encEx) {
             logger.warn("暗号化Excelファイルのため本文抽出をスキップ（ファイル名のみ登録）: " + filePathStr);
         }
+        return false;
     }
 
     private static void ensureOldDeleted(IndexWriter writer, String filePathStr, boolean[] oldDeleted)
@@ -1000,7 +1013,7 @@ public class ExcelIncrementalIndexer {
 
         private final List<BoundSheetRecord> boundSheetRecords = new ArrayList<BoundSheetRecord>();
         private BoundSheetRecord[] orderedSheets = null;
-        private SSTRecord sstRecord = null;
+        private List<String> sharedStrings = new ArrayList<String>();
 
         private int bofDepth = 0;
         private int sheetIndex = -1;
@@ -1028,6 +1041,10 @@ public class ExcelIncrementalIndexer {
             this.dirPath = dirPath;
             this.fileName = fileName;
             this.addedDocs = addedDocs;
+        }
+
+        void setSharedStrings(List<String> sharedStrings) {
+            this.sharedStrings = sharedStrings;
         }
 
         void setFormatListener(FormatTrackingHSSFListener formatListener) {
@@ -1075,10 +1092,6 @@ public class ExcelIncrementalIndexer {
                     boundSheetRecords.add((BoundSheetRecord) record);
                     break;
 
-                case SSTRecord.sid:
-                    sstRecord = (SSTRecord) record;
-                    break;
-
                 case BOFRecord.sid:
                     handleBof((BOFRecord) record);
                     break;
@@ -1093,12 +1106,10 @@ public class ExcelIncrementalIndexer {
                     break;
 
                 case LabelSSTRecord.sid:
-                    if (sstRecord != null) {
-                        LabelSSTRecord lrec = (LabelSSTRecord) record;
-                        UnicodeString ustr = sstRecord.getString(lrec.getSSTIndex());
-                        if (ustr != null) {
-                            appendCellValue(lrec.getRow(), lrec.getColumn() & 0xFFFF, ustr.getString());
-                        }
+                    LabelSSTRecord lrec = (LabelSSTRecord) record;
+                    int sstIndex = lrec.getSSTIndex();
+                    if (sstIndex >= 0 && sstIndex < sharedStrings.size()) {
+                        appendCellValue(lrec.getRow(), lrec.getColumn() & 0xFFFF, sharedStrings.get(sstIndex));
                     }
                     break;
 

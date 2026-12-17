@@ -52,6 +52,7 @@ public class SelfTest {
             testSchemaVersionPreservedOnPartialUpdate(tempRoot);
             testPartialFailureRetryAndDeletionCleanup(tempRoot);
             testConfigModeCleansRemovedRoot(tempRoot);
+            testXlsPhoneticLengthMismatch(tempRoot);
         } finally {
             deleteRecursively(tempRoot.toFile());
         }
@@ -471,7 +472,7 @@ public class SelfTest {
                     Collections.<String>emptyList(),
                     indexDir, 1, 0L, true, false, logger).run();
 
-            // manifest.dat を旧スキーマ v2 へ書き換え（現行は v3）
+            // manifest.dat を旧スキーマ v2 へ書き換え（現行は v4）
             Path manifestPath = indexDir.resolve(ExcelIncrementalIndexer.MANIFEST_FILE_NAME);
             String v2Manifest = "# schema_version=2\n# path\tlastModified\tfileSize\n"
                     + fileA.toAbsolutePath().normalize().toString() + "\t"
@@ -494,7 +495,7 @@ public class SelfTest {
                     afterPartialManifest.contains("# schema_version=2"),
                     "manifest=" + afterPartialManifest);
 
-            // 次回通常実行（dirA, dirB 両方）→ v2→v3 自動全量再構築が発動し A も再構築される
+            // 次回通常実行（dirA, dirB 両方）→ v2→v4 自動全量再構築が発動し A も再構築される
             ExcelIncrementalIndexer.RunSummary fullSum = new ExcelIncrementalIndexer(
                     Arrays.asList(dirA, dirB),
                     Collections.<String>emptyList(),
@@ -730,7 +731,7 @@ public class SelfTest {
                     offlineSum.schemaRebuildTriggered && !offlineSum.usedCreateMode,
                     "triggered=" + offlineSum.schemaRebuildTriggered + ", create=" + offlineSum.usedCreateMode);
 
-            // 2) 全フォルダ到達可能状態で実行 → 自動全量再構築が発動し現行スキーマ(v3)へ更新
+            // 2) 全フォルダ到達可能状態で実行 → 自動全量再構築が発動し現行スキーマ(v4)へ更新
             ExcelIncrementalIndexer onlineRun = new ExcelIncrementalIndexer(
                     Collections.singletonList(docsDir),
                     Collections.<String>emptyList(),
@@ -793,6 +794,161 @@ public class SelfTest {
             }
         } finally {
             logger.close();
+        }
+    }
+
+    /**
+     * ふりがなブロックの内部長と外側の cbExtRst が食い違う .xls（POI 単体では Invalid compressFlag や
+     * 文字ずれになる）でも全文字列を正しく読めること、および SST 破損時は読取済み分を保持して
+     * 部分失敗になることを検証する。
+     */
+    private static void testXlsPhoneticLengthMismatch(Path tempRoot) throws Exception {
+        Path docsDir = tempRoot.resolve("sst_docs");
+        Path brokenDir = tempRoot.resolve("sst_broken_docs");
+        Path indexDir = tempRoot.resolve("sst_index");
+        Path brokenIndexDir = tempRoot.resolve("sst_broken_index");
+        Files.createDirectories(docsDir);
+        Files.createDirectories(brokenDir);
+        createPhoneticXls(docsDir.resolve("ふりがな.xls"), false);
+        createPhoneticXls(brokenDir.resolve("破損.xls"), true);
+
+        ExcelIncrementalIndexer.Logger logger = new ExcelIncrementalIndexer.Logger(null);
+        try {
+            ExcelIncrementalIndexer.RunSummary ok = new ExcelIncrementalIndexer(
+                    Collections.singletonList(docsDir),
+                    Collections.<String>emptyList(), Collections.<String>emptyList(),
+                    indexDir, 1, 0L, true, false, logger).run();
+            assertTrue("ふりがな長不一致 .xls が完全成功する",
+                    ok.successFiles == 1 && ok.partialErrorFiles == 0 && ok.errorFiles == 0,
+                    "success=" + ok.successFiles + ", partial=" + ok.partialErrorFiles + ", error=" + ok.errorFiles);
+            ExcelIncrementalIndexer.RunSummary ng = new ExcelIncrementalIndexer(
+                    Collections.singletonList(brokenDir),
+                    Collections.<String>emptyList(), Collections.<String>emptyList(),
+                    brokenIndexDir, 1, 0L, true, false, logger).run();
+            assertTrue("SST 破損 .xls は部分失敗になる", ng.partialErrorFiles == 1 && ng.errorFiles == 0,
+                    "partial=" + ng.partialErrorFiles + ", error=" + ng.errorFiles);
+        } finally {
+            logger.close();
+        }
+
+        ExcelFastSearcher searcher = new ExcelFastSearcher(
+                indexDir, 5000, 100, 160, "ALL", ExcelFastSearcher.SearchScope.ROW,
+                false, Collections.<String>emptyList(), Collections.<String>emptyList(),
+                tempRoot, "out", ExcelFastSearcher.ExportKeywordMode.NONE);
+        try {
+            searcher.open();
+            assertHitCount("ふりがな付き全1200文字列がヒット", searcher, "キョウ処理", 1200);
+            assertHitCount("先頭の文字列がヒット", searcher, "番号1000番", 1);
+            assertHitCount("末尾の文字列がヒット", searcher, "番号2199番", 1);
+            assertHitCount("ふりがな自体は検索対象外", searcher, "ショリバンゴウ", 0);
+        } finally {
+            searcher.close();
+        }
+
+        ExcelFastSearcher brokenSearcher = new ExcelFastSearcher(
+                brokenIndexDir, 5000, 100, 160, "ALL", ExcelFastSearcher.SearchScope.ROW,
+                false, Collections.<String>emptyList(), Collections.<String>emptyList(),
+                tempRoot, "out", ExcelFastSearcher.ExportKeywordMode.NONE);
+        try {
+            brokenSearcher.open();
+            assertHitCount("SST 破損前の文字列は保持される", brokenSearcher, "番号1000番", 1);
+            assertHitCount("SST 破損後の文字列は登録されない", brokenSearcher, "番号2199番", 0);
+        } finally {
+            brokenSearcher.close();
+        }
+    }
+
+    /** 1200 個のふりがな付き共有文字列を持つ .xls を生成する（SST は手組みで差し替える）。 */
+    private static void createPhoneticXls(Path path, boolean truncateSst) throws IOException {
+        int count = 1200;
+        byte[] book;
+        try (HSSFWorkbook wb = new HSSFWorkbook()) {
+            HSSFSheet sheet = wb.createSheet("ふりがな");
+            for (int i = 0; i < count; i++) {
+                sheet.createRow(i).createCell(0).setCellValue("仮" + i);
+            }
+            book = wb.getBytes();
+        }
+
+        // SST を CONTINUE 境界（8224 バイト）で分割しながら組み立てる
+        java.util.List<byte[]> segments = new java.util.ArrayList<byte[]>();
+        java.io.ByteArrayOutputStream seg = new java.io.ByteArrayOutputStream();
+        writeLe(seg, count, 4);
+        writeLe(seg, count, 4);
+        byte[] kana = "ショリバンゴウ".getBytes(StandardCharsets.UTF_16LE);
+        for (int i = 0; i < count; i++) {
+            String text = "キョウ処理番号" + (1000 + i) + "番";
+            // 一部だけ外側の長さを 4 バイト余分にして POI の誤読条件を再現する
+            int padding = i % 100 == 50 ? 4 : 0;
+            int extSize = 14 + kana.length + 6 + padding;
+            if (seg.size() + 9 > 8224) {
+                segments.add(seg.toByteArray());
+                seg = new java.io.ByteArrayOutputStream();
+            }
+            writeLe(seg, text.length(), 2);
+            seg.write(5);
+            writeLe(seg, extSize, 4);
+            for (int c = 0; c < text.length(); c++) {
+                if (seg.size() + 2 > 8224) {
+                    segments.add(seg.toByteArray());
+                    seg = new java.io.ByteArrayOutputStream();
+                    seg.write(1);
+                }
+                writeLe(seg, text.charAt(c), 2);
+            }
+            java.io.ByteArrayOutputStream ext = new java.io.ByteArrayOutputStream();
+            writeLe(ext, 1, 2);
+            writeLe(ext, 10 + kana.length + 6, 2);
+            writeLe(ext, 0, 4);
+            writeLe(ext, 1, 2);
+            writeLe(ext, kana.length / 2, 2);
+            writeLe(ext, kana.length / 2, 2);
+            ext.write(kana, 0, kana.length);
+            writeLe(ext, 0, 4);
+            writeLe(ext, 3, 2);
+            writeLe(ext, 0, padding);
+            for (byte b : ext.toByteArray()) {
+                if (seg.size() >= 8224) {
+                    segments.add(seg.toByteArray());
+                    seg = new java.io.ByteArrayOutputStream();
+                }
+                seg.write(b);
+            }
+        }
+        segments.add(seg.toByteArray());
+        if (truncateSst) {
+            segments = segments.subList(0, segments.size() / 2);
+        }
+
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        boolean skipContinue = false;
+        for (int p = 0; p + 4 <= book.length;) {
+            int sid = (book[p] & 0xFF) | ((book[p + 1] & 0xFF) << 8);
+            int size = 4 + ((book[p + 2] & 0xFF) | ((book[p + 3] & 0xFF) << 8));
+            if (sid == 0xFC) {
+                for (int i = 0; i < segments.size(); i++) {
+                    writeLe(out, i == 0 ? 0xFC : 0x3C, 2);
+                    writeLe(out, segments.get(i).length, 2);
+                    out.write(segments.get(i));
+                }
+                skipContinue = true;
+            } else if (!(skipContinue && sid == 0x3C)) {
+                skipContinue = false;
+                out.write(book, p, size);
+            }
+            p += size;
+        }
+        try (org.apache.poi.poifs.filesystem.POIFSFileSystem fs =
+                     new org.apache.poi.poifs.filesystem.POIFSFileSystem();
+             java.io.OutputStream fos = Files.newOutputStream(path)) {
+            fs.createDocument(new java.io.ByteArrayInputStream(out.toByteArray()), "Workbook");
+            fs.writeFilesystem(fos);
+        }
+    }
+
+    private static void writeLe(java.io.ByteArrayOutputStream out, int value, int bytes) {
+        for (int i = 0; i < bytes; i++) {
+            out.write(value >> (8 * i));
         }
     }
 
